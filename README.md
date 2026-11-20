@@ -14,9 +14,10 @@ Design 3D acoustic wind bores, Cremonese bowed strings, undercut marimba bars, m
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config \
   libasound2-dev libjack-jackd2-dev \
-  libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+  libx11-dev libx11-xcb-dev libxcursor-dev libxext-dev libxfixes-dev \
+  libxi-dev libxinerama-dev libxrandr-dev libxrender-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-icccm4-dev \
-  libxkbcommon-dev libgl1-mesa-dev
+  libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev
 
 # Run DSP, preset, and zero-allocation audio-thread test suites
 cargo test --release --all-features
