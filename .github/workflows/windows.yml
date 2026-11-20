@@ -1,0 +1,150 @@
+# Builds, lints, tests, signs and packages the Windows Standalone, VST3 and CLAP targets.
+
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    # NOT tags. release.yml calls this workflow on a tag via workflow_call, so
+    # listening for tags here too would run every release build twice.
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  # Read-only: publishing lives in release.yml, and a called workflow may not
+  # request more permissions than its caller grants.
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022   # pinned, not windows-latest: keep MSVC/SDK predictable
+    timeout-minutes: 45
+
+    # Job level: scripts/sign-windows.ps1 reads the certificate from the
+    # environment rather than the command line, so it never reaches a log.
+    env:
+      CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9.]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
+            if ($version -ne $cargoVersion) {
+              Write-Host "::warning::Tag v$version does not match Cargo.toml version $cargoVersion"
+            }
+          } else {
+            $version = "$cargoVersion+$($env:GITHUB_SHA.Substring(0,7))"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version"
+
+      - name: Check committed inputs are present
+        shell: pwsh
+        run: |
+          $required = @(
+            'Cargo.toml',
+            'Cargo.lock',
+            'LICENSE',
+            'LICENSE-GPL3',
+            '.cargo/config.toml',
+            'presets/01_grenadilla_clarinet.meshvst',
+            'presets/02_spun_brass_cornet.meshvst',
+            'presets/03_silver_concert_flute.meshvst',
+            'presets/04_cremonese_bowed_cello.meshvst',
+            'presets/05_rosewood_marimba.meshvst',
+            'presets/06_steel_carillon.meshvst',
+            'presets/07_soundbox_bronze_lyre.meshvst',
+            'presets/08_whoopee_flatulophone.meshvst'
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            Write-Host "::error::Missing from a clean checkout:"
+            $missing | ForEach-Object { Write-Host "::error::  $_" }
+            exit 1
+          }
+          Write-Host "All required inputs present."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (all features + GPL-free standalone)
+        shell: pwsh
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets --no-default-features --features standalone -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run test suites
+        run: cargo test --release --all-features
+
+      # Build standalone with --no-default-features --features standalone so the
+      # shipped .exe does not link vst3-sys (pure PPPL-1.0).
+      - name: Build standalone synthesizer
+        run: cargo build --release --no-default-features --features standalone --bin mesh_acoustic_vst
+
+      - name: Bundle VST3 and CLAP plugins
+        run: cargo xtask bundle mesh_acoustic_vst --release
+
+      # Sign BEFORE packaging so the .exe, .clap, and inner .vst3 DLL inside the
+      # shipped .zip carry Authenticode signatures. No-ops cleanly when
+      # WINDOWS_CERT_PFX_BASE64 is not configured (e.g. forks and PRs).
+      - name: Sign binaries
+        shell: pwsh
+        run: |
+          ./scripts/sign-windows.ps1 -Targets @(
+            'target/release/mesh_acoustic_vst.exe',
+            'target/bundled/mesh_acoustic_vst.clap',
+            'target/bundled/mesh_acoustic_vst.vst3/Contents/x86_64-win/mesh_acoustic_vst.vst3'
+          )
+
+      - name: Package
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version "${{ steps.version.outputs.version }}"
+
+      - name: Verify packaged layout
+        shell: pwsh
+        run: |
+          $stage = 'dist/PhysBox-VST'
+          $zip = "dist/PhysBox-VST-${{ steps.version.outputs.version }}-windows-x64.zip"
+          $required = @(
+            "$stage/mesh_acoustic_vst.exe",
+            "$stage/mesh_acoustic_vst.clap",
+            "$stage/mesh_acoustic_vst.vst3/Contents/x86_64-win/mesh_acoustic_vst.vst3",
+            "$stage/presets/01_grenadilla_clarinet.meshvst",
+            "$stage/presets/08_whoopee_flatulophone.meshvst",
+            "$stage/LICENSE.txt",
+            "$stage/LICENSE-GPL3.txt",
+            "$stage/README.txt",
+            $zip
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            $missing | ForEach-Object { Write-Host "::error::Missing from packaged output: $_" }
+            exit 1
+          }
+          Write-Host "Packaged layout verified cleanly."
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: physbox-vst-windows-${{ steps.version.outputs.version }}
+          path: dist/PhysBox-VST-*.zip
+          if-no-files-found: error
+          retention-days: 30

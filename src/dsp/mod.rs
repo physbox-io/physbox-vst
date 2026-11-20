@@ -1,0 +1,1671 @@
+// ---------------------------------------------------------------------------
+// Zero-Allocation Polyphonic MIDI Physical Acoustics v2 DSP Engine (`vst/src/dsp/mod.rs`)
+// ---------------------------------------------------------------------------
+//
+// Unifies Mesh's four physical acoustic synthesis engines + shared 3D Vibro-Acoustic
+// Body FIR Convolver under a sample-accurate, zero-allocation 16-voice polyphonic
+// MIDI synthesizer:
+//   - `WindBore` (`wind.rs`): 1D Conical Transfer-Matrix (TMM) input-impedance
+//     bore harmonics `H_1..H_28`, Fletcher sub-resonant autonomous flap-valve +
+//     Rosenberg mucosal saw-pulse & sweeping vowel-formant squelch, nonlinear
+//     waveshaper, dual-stage 24 dB/oct Risset bell lowpass, and puff-gated noise.
+//   - `BowedString` (`bowed.rs`): Helmholtz / Schelleng bow-force wedge (`flautando`,
+//     `helmholtz`, `raucous`), 24 Cremer corner-rounded & bow-comb harmonics across
+//     a 3-ribbon detuned ensemble + Schumacher stochastic rosin flyback jitter,
+//     delayed vibrato bloom, rosin whisper, and Bessel `Q = 0.52` viscoelastic rolloff.
+//   - `ModalPercussion` (`modal.rs`): Rayleigh–Ritz / Timoshenko variable-section
+//     modal resonators with 12-basis Legendre spatial strike coordinate `strike_xi`,
+//     two-body Hertzian `v_rel^-0.2` contact scaling, and dipole `radiation_scale`.
+//   - `PluckedString` (`modal.rs`): Mersenne + Fletcher stiff-string dispersed
+//     partial bank with pluck-position comb filtering and coupled 3D soundbox FIR.
+//   - `BodyConvolver` (`convolver.rs`): Shared zero-latency stereo Uniform Partitioned
+//     Overlap-Save (UPOLS) 3D FDTD / Kirchhoff shell-and-cavity FIR convolver with
+//     click-free A/B preset crossfading.
+//
+// Zero-allocation guarantee (`nih_plug` `assert_process_allocs` clean!):
+//   - All voice pools, 3D body convolver FDL partitions, and studio chamber reverb
+//     delay lines are pre-allocated once in `DspEngine::new()`.
+//   - `initialize`, `reset`, `set_patch`, `note_on`, `note_off`, `control_change`,
+//     `set_pitch_bend`, and `process_block` perform ZERO heap allocations!
+// ---------------------------------------------------------------------------
+
+pub mod biquad;
+pub mod bowed;
+pub mod convolver;
+pub mod modal;
+pub mod reverb;
+pub mod wind;
+
+pub use self::bowed::{BowedRegime, BowedStringPatch, MAX_BOWED_HARMONICS};
+pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
+
+use self::biquad::OnePoleSmoother;
+use self::bowed::{map_drive_to_bow_force, map_macro_to_bow_beta, BowedVoice};
+use self::modal::{ModalModeSpec, ModalPatch, ModalRegime, ModalSynthVoice, MAX_MODAL_PARTIALS};
+use self::reverb::StudioChamberReverb;
+use self::wind::{
+    solve_conical_bore_tmm, BoreShape, ToneholeSpec, WindBorePatch, WindExciter, WindVoice,
+    MAX_IMPEDANCE_BINS,
+};
+
+pub const MAX_POLYPHONY: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DspInstrumentKind {
+    WindBore,
+    BowedString,
+    ModalPercussion,
+    PluckedString,
+}
+
+/// Real-time-safe active acoustic patch stored inside `DspEngine` (zero `Vec`s!).
+#[derive(Clone)]
+pub struct ActiveDspPatch {
+    pub kind: DspInstrumentKind,
+    pub wind: WindBorePatch,
+    pub bowed: BowedStringPatch,
+    pub modal: ModalPatch,
+    pub body_ir: BodyIrPatch,
+}
+
+impl Default for ActiveDspPatch {
+    fn default() -> Self {
+        Self::clarinet()
+    }
+}
+
+impl ActiveDspPatch {
+    pub fn clarinet() -> Self {
+        Self {
+            kind: DspInstrumentKind::WindBore,
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn brass_cornet() -> Self {
+        let mut radii = [0.0056_f32; 36];
+        for (k, r) in radii.iter_mut().enumerate() {
+            let u = k as f32 / 35.0;
+            let lead = 0.0056 + (0.060 - 0.0056) * 0.08 * u;
+            *r = lead + (0.060 - lead) * u.powf(3.2);
+        }
+        let mut wind = WindBorePatch::from_physical_geometry(
+            WindExciter::BrassLip,
+            BoreShape::FlaredHorn,
+            &radii,
+            1.34,
+            &[],
+            0.0,
+            0.0,
+        );
+        if wind.mode_count >= 3 {
+            wind.reference_pitch_hz = wind.resonant_modes_hz[2].max(220.0);
+        }
+        wind.default_breath_kpa = 3.0;
+        Self {
+            kind: DspInstrumentKind::WindBore,
+            wind,
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn concert_flute() -> Self {
+        let radii = [0.0095_f32; 36];
+        let mut wind = WindBorePatch::from_physical_geometry(
+            WindExciter::FluteJet,
+            BoreShape::Cylindrical,
+            &radii,
+            0.60,
+            &[],
+            0.0,
+            0.0,
+        );
+        wind.default_breath_kpa = 2.2;
+        Self {
+            kind: DspInstrumentKind::WindBore,
+            wind,
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn cremonese_cello() -> Self {
+        Self::from_bowed_patch(BowedStringPatch::default_cremonese_cello())
+    }
+
+    pub fn marimba() -> Self {
+        Self {
+            kind: DspInstrumentKind::ModalPercussion,
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn metallophone_plate() -> Self {
+        Self {
+            kind: DspInstrumentKind::ModalPercussion,
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_metallophone_plate(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn plucked_string() -> Self {
+        Self {
+            kind: DspInstrumentKind::PluckedString,
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_plucked_string(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    pub fn whoopee_flatulophone() -> Self {
+        Self {
+            kind: DspInstrumentKind::WindBore,
+            wind: WindBorePatch::default_whoopee_flatulophone(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    /// Builds a real-time-safe `ActiveDspPatch` for a bowed-string instrument (`InstrumentKind::BowedString`).
+    pub fn from_bowed_patch(bowed: BowedStringPatch) -> Self {
+        Self {
+            kind: DspInstrumentKind::BowedString,
+            wind: WindBorePatch::default_clarinet(),
+            bowed,
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    /// Builds a real-time-safe `ActiveDspPatch` from raw Wind parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_wind_params(
+        exciter: WindExciter,
+        bore_shape: BoreShape,
+        bell_cutoff_hz: f32,
+        mute_factor: f32,
+        breach_factor: f32,
+        length_m: f32,
+        profile_radii_m: &[f32],
+        toneholes: &[ToneholeSpec],
+        resonant_modes_hz: &[f32],
+        mode_impedance_peaks: &[f32],
+        grid_f_min: f32,
+        grid_f_step: f32,
+        grid_mag_norm: &[f32],
+        default_breath_kpa: f32,
+        harmonic_lock_mode: bool,
+    ) -> Self {
+        let mut wind = if grid_mag_norm.is_empty() && profile_radii_m.len() >= 2 {
+            let tmm = solve_conical_bore_tmm(
+                profile_radii_m,
+                length_m.max(0.06),
+                toneholes,
+                exciter == WindExciter::FluteJet,
+                mute_factor,
+            );
+            let mut w = WindBorePatch::default_clarinet();
+            w.exciter = exciter;
+            w.bore_shape = bore_shape;
+            w.bell_cutoff_hz = bell_cutoff_hz.clamp(380.0, 12_000.0);
+            w.mute_factor = mute_factor.clamp(0.0, 1.0);
+            w.breach_factor = breach_factor.clamp(0.0, 1.0);
+            let mc = if !resonant_modes_hz.is_empty() {
+                resonant_modes_hz.len().min(8)
+            } else {
+                tmm.peaks_hz.len().min(8)
+            };
+            w.mode_count = mc.max(1);
+            for i in 0..mc {
+                w.resonant_modes_hz[i] = resonant_modes_hz
+                    .get(i)
+                    .copied()
+                    .or_else(|| tmm.peaks_hz.get(i).copied())
+                    .unwrap_or(261.63);
+                w.mode_impedance_peaks[i] = mode_impedance_peaks
+                    .get(i)
+                    .copied()
+                    .or_else(|| tmm.peaks_mag.get(i).copied())
+                    .unwrap_or(8.0);
+            }
+            w.reference_pitch_hz = if exciter == WindExciter::BrassLip && mc >= 2 {
+                w.resonant_modes_hz[1].clamp(45.0, 3500.0)
+            } else {
+                w.resonant_modes_hz[0].clamp(45.0, 3500.0)
+            };
+            w.has_impedance_grid = !tmm.mag_norm.is_empty();
+            w.grid_f_min = tmm.f_min;
+            w.grid_f_step = tmm.f_step;
+            w.grid_len = tmm.mag_norm.len().min(MAX_IMPEDANCE_BINS);
+            w.grid_mag_norm[..w.grid_len].copy_from_slice(&tmm.mag_norm[..tmm.mag_norm.len().min(MAX_IMPEDANCE_BINS)]);
+            w
+        } else {
+            let mut w = WindBorePatch::default_clarinet();
+            w.exciter = exciter;
+            w.bore_shape = bore_shape;
+            w.bell_cutoff_hz = bell_cutoff_hz.clamp(380.0, 12_000.0);
+            w.mute_factor = mute_factor.clamp(0.0, 1.0);
+            w.breach_factor = breach_factor.clamp(0.0, 1.0);
+            if !resonant_modes_hz.is_empty() {
+                let mc = resonant_modes_hz.len().min(8);
+                w.mode_count = mc;
+                for i in 0..mc {
+                    w.resonant_modes_hz[i] = resonant_modes_hz[i].clamp(30.0, 8000.0);
+                    w.mode_impedance_peaks[i] =
+                        mode_impedance_peaks.get(i).copied().unwrap_or(8.0);
+                }
+                w.reference_pitch_hz = if exciter == WindExciter::BrassLip && mc >= 2 {
+                    w.resonant_modes_hz[1].clamp(45.0, 3500.0)
+                } else {
+                    w.resonant_modes_hz[0].clamp(45.0, 3500.0)
+                };
+            }
+            if !grid_mag_norm.is_empty() && grid_f_step > 0.0 {
+                w.has_impedance_grid = true;
+                w.grid_f_min = grid_f_min;
+                w.grid_f_step = grid_f_step;
+                w.grid_len = grid_mag_norm.len().min(MAX_IMPEDANCE_BINS);
+                w.grid_mag_norm[..w.grid_len].copy_from_slice(&grid_mag_norm[..w.grid_len]);
+            } else {
+                w.has_impedance_grid = false;
+                w.grid_len = 0;
+            }
+            w
+        };
+        wind.default_breath_kpa = default_breath_kpa.clamp(0.6, 5.5);
+        wind.harmonic_lock_mode = harmonic_lock_mode;
+        Self {
+            kind: DspInstrumentKind::WindBore,
+            wind,
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    /// Sets the preset's default embouchure frequency (e.g. `46.0` Hz on `Whoopee Flatulophone`).
+    pub fn with_wind_embouchure(mut self, default_embouchure_hz: f32) -> Self {
+        if default_embouchure_hz.is_finite() && default_embouchure_hz > 10.0 {
+            self.wind.default_embouchure_hz = default_embouchure_hz.clamp(16.0, 4000.0);
+        }
+        self
+    }
+
+    /// Builds a real-time-safe `ActiveDspPatch` for Modal Percussion or Plucked String presets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_modal_params(
+        is_plucked_string: bool,
+        fundamental_hz: f32,
+        regime: ModalRegime,
+        contact_duration_sec: f32,
+        brightness: f32,
+        quality_q: f32,
+        modes: &[ModalModeSpec],
+    ) -> Self {
+        let mut m = if is_plucked_string {
+            ModalPatch::default_plucked_string()
+        } else {
+            let mut base = ModalPatch::default_marimba();
+            // Clear marimba's default Legendre vectors unless supplied via `with_modal_spatial`!
+            base.has_spatial_modes = false;
+            base.spatial_mode_count = 0;
+            base
+        };
+        m.is_pluck = is_plucked_string;
+        m.fundamental_hz = fundamental_hz.clamp(16.0, 8000.0);
+        m.regime = regime;
+        m.contact_duration_sec = contact_duration_sec.clamp(0.0002, 0.008);
+        m.brightness = brightness.clamp(0.05, 1.0);
+        m.quality_q = quality_q.clamp(10.0, 5000.0);
+        if !modes.is_empty() {
+            let mc = modes.len().min(MAX_MODAL_PARTIALS);
+            m.mode_count = mc;
+            for (i, src) in modes.iter().take(mc).enumerate() {
+                m.modes[i] = *src;
+            }
+        }
+        Self {
+            kind: if is_plucked_string {
+                DspInstrumentKind::PluckedString
+            } else {
+                DspInstrumentKind::ModalPercussion
+            },
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            modal: m,
+            body_ir: BodyIrPatch::disabled(),
+        }
+    }
+
+    /// Attaches 12-basis Legendre Rayleigh–Ritz spatial mode shapes, strike coordinate `strike_xi`,
+    /// and dipole `radiating_width_m` to a modal patch.
+    pub fn with_modal_spatial(
+        mut self,
+        strike_xi: f32,
+        radiating_width_m: f32,
+        raw_freqs_hz: &[f32],
+        raw_base_gains: &[f32],
+        raw_mode_qs: &[f32],
+        mode_vectors: &[Vec<f32>],
+    ) -> Self {
+        self.modal.apply_spatial_modes(
+            strike_xi,
+            radiating_width_m,
+            raw_freqs_hz,
+            raw_base_gains,
+            raw_mode_qs,
+            mode_vectors,
+        );
+        self
+    }
+
+    /// Attaches a 3D Vibro-Acoustic Body Impulse Response (`BodyIrPatch`) to any `ActiveDspPatch`.
+    pub fn with_body_ir(
+        mut self,
+        samples: &[f32],
+        sample_rate: f32,
+        radiation_gain: f32,
+        signature_hash: u64,
+    ) -> Self {
+        self.body_ir =
+            BodyIrPatch::from_slice(samples, sample_rate, radiation_gain, signature_hash);
+        self
+    }
+}
+
+/// Real-time macro parameters passed from `nih_plug` `Params` per block / sub-block.
+#[derive(Clone, Copy, Debug)]
+pub struct DspMacroParams {
+    pub master_gain: f32,
+    pub breath_drive: f32,
+    pub embouchure_brightness: f32,
+    pub bell_damping_scale: f32,
+    pub vibrato_depth: f32,
+    pub reverb_mix: f32,
+    pub attack_sec: f32,
+    pub release_sec: f32,
+    pub pitch_bend_range_semitones: f32,
+}
+
+impl Default for DspMacroParams {
+    fn default() -> Self {
+        Self {
+            master_gain: 0.90,
+            breath_drive: 1.0,
+            embouchure_brightness: 0.0,
+            bell_damping_scale: 1.0,
+            vibrato_depth: 0.20,
+            reverb_mix: 0.13,
+            attack_sec: 0.012,
+            release_sec: 0.12,
+            pitch_bend_range_semitones: 2.0,
+        }
+    }
+}
+
+/// Lock-free telemetry snapshot exported from `DspEngine` to atomic UI meters after each block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DspTelemetry {
+    pub active_notes_lo: u64,
+    pub active_notes_hi: u64,
+    pub active_voice_count: u32,
+    pub last_note: u32,
+    pub last_velocity: f32,
+    pub current_breath_kpa: f32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+}
+
+/// Converts MIDI note (`0..=127`) + pitch bend semitones to exact concert frequency in Hz (`A4 = 69 -> 440.0 Hz`).
+#[inline]
+pub fn midi_note_to_hz(note: u8, bend_semitones: f32) -> f32 {
+    let semis = (note as f32 - 69.0) + bend_semitones;
+    440.0 * 2.0_f32.powf(semis * (1.0 / 12.0))
+}
+
+/// Sample-accurate, zero-allocation 16-voice polyphonic physical acoustics v2 DSP engine.
+pub struct DspEngine {
+    sample_rate: f32,
+    patch: Box<ActiveDspPatch>,
+
+    wind_voices: Box<[WindVoice; MAX_POLYPHONY]>,
+    bowed_voices: Box<[BowedVoice; MAX_POLYPHONY]>,
+    modal_voices: Box<[ModalSynthVoice; MAX_POLYPHONY]>,
+    body_convolver: BodyConvolver,
+    reverb: StudioChamberReverb,
+    master_gain_smoother: OnePoleSmoother,
+
+    // MIDI continuous controller state
+    pitch_bend_norm: f32,
+    cc1_mod_wheel: f32,
+    cc2_breath: Option<f32>,
+    cc11_expression: f32,
+    sustain_pedal: bool,
+
+    held_keys_lo: u64,
+    held_keys_hi: u64,
+
+    last_note: u32,
+    last_velocity: f32,
+    last_breath_kpa: f32,
+    last_peak_l: f32,
+    last_peak_r: f32,
+}
+
+impl Default for DspEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DspEngine {
+    pub fn new() -> Self {
+        let sr = 48_000.0;
+        let wind_voices = Box::new(std::array::from_fn(|i| WindVoice::new(i, sr)));
+        let bowed_voices = Box::new(std::array::from_fn(|i| BowedVoice::new(i, sr)));
+        let modal_voices = Box::new(std::array::from_fn(|i| ModalSynthVoice::new(i, sr)));
+
+        Self {
+            sample_rate: sr,
+            patch: Box::new(ActiveDspPatch::default()),
+            wind_voices,
+            bowed_voices,
+            modal_voices,
+            body_convolver: BodyConvolver::new(),
+            reverb: StudioChamberReverb::new(),
+            master_gain_smoother: OnePoleSmoother::new(0.90),
+            pitch_bend_norm: 0.0,
+            cc1_mod_wheel: 0.0,
+            cc2_breath: None,
+            cc11_expression: 1.0,
+            sustain_pedal: false,
+            held_keys_lo: 0,
+            held_keys_hi: 0,
+            last_note: u32::MAX,
+            last_velocity: 0.0,
+            last_breath_kpa: 0.0,
+            last_peak_l: 0.0,
+            last_peak_r: 0.0,
+        }
+    }
+
+    /// Initializes sample-rate-dependent buffers (`44100`, `48000`, `96000`, `192000`).
+    /// Performs ZERO heap allocations.
+    pub fn initialize(&mut self, sample_rate: f32) {
+        let sr = sample_rate.clamp(8_000.0, 192_000.0);
+        self.sample_rate = sr;
+        for v in self.wind_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        for v in self.bowed_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        for v in self.modal_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        self.body_convolver.initialize(sr);
+        self.body_convolver.set_ir(&self.patch.body_ir, sr);
+        self.reverb.initialize(sr);
+        self.reset_controllers();
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    fn reset_controllers(&mut self) {
+        self.pitch_bend_norm = 0.0;
+        self.cc1_mod_wheel = 0.0;
+        self.cc2_breath = None;
+        self.cc11_expression = 1.0;
+        self.sustain_pedal = false;
+        self.held_keys_lo = 0;
+        self.held_keys_hi = 0;
+        self.last_peak_l = 0.0;
+        self.last_peak_r = 0.0;
+    }
+
+    /// Resets all voices, MIDI controllers, body convolver, and reverb tails cleanly without allocating.
+    pub fn reset(&mut self) {
+        for v in self.wind_voices.iter_mut() {
+            v.reset();
+        }
+        for v in self.bowed_voices.iter_mut() {
+            v.reset();
+        }
+        for v in self.modal_voices.iter_mut() {
+            v.reset();
+        }
+        self.body_convolver.reset();
+        self.reverb.reset();
+        self.reset_controllers();
+    }
+
+    /// Swaps the active DSP patch cleanly on the audio thread (ZERO heap allocations!).
+    /// Smoothly releases voices of any previous instrument family and crossfades the 3D `BodyConvolver`.
+    pub fn set_patch(&mut self, next_patch: ActiveDspPatch) {
+        let prev_kind = self.patch.kind;
+        let kind_changed = prev_kind != next_patch.kind;
+        *self.patch = next_patch;
+        self.body_convolver
+            .set_ir(&self.patch.body_ir, self.sample_rate);
+
+        if kind_changed {
+            for v in self.wind_voices.iter_mut() {
+                if v.active {
+                    v.release(0.025);
+                }
+            }
+            for v in self.bowed_voices.iter_mut() {
+                if v.active {
+                    v.release(0.035);
+                }
+            }
+            for v in self.modal_voices.iter_mut() {
+                if v.active {
+                    v.release(0.035);
+                }
+            }
+        }
+    }
+
+    pub fn active_patch(&self) -> &ActiveDspPatch {
+        &self.patch
+    }
+
+    #[inline]
+    fn mark_key_down(&mut self, note: u8) {
+        if note < 64 {
+            self.held_keys_lo |= 1_u64 << note;
+        } else if note < 128 {
+            self.held_keys_hi |= 1_u64 << (note - 64);
+        }
+    }
+
+    #[inline]
+    fn mark_key_up(&mut self, note: u8) {
+        if note < 64 {
+            self.held_keys_lo &= !(1_u64 << note);
+        } else if note < 128 {
+            self.held_keys_hi &= !(1_u64 << (note - 64));
+        }
+    }
+
+    #[inline]
+    fn is_key_down(&self, note: u8) -> bool {
+        if note < 64 {
+            (self.held_keys_lo & (1_u64 << note)) != 0
+        } else if note < 128 {
+            (self.held_keys_hi & (1_u64 << (note - 64))) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn effective_wind_breath_kpa(&self, velocity: f32, macros: &DspMacroParams) -> f32 {
+        let base_kpa = self.patch.wind.default_breath_kpa.max(1.2);
+        let vel_kpa = base_kpa * (0.42 + 0.83 * velocity.clamp(0.02, 1.0).powf(0.75));
+        let expr = self.cc11_expression.clamp(0.0, 1.0);
+        let raw = if let Some(cc2) = self.cc2_breath {
+            (0.15 + 4.2 * cc2.clamp(0.0, 1.0)) * (0.55 + 0.45 * velocity)
+        } else {
+            vel_kpa * (0.18 + 0.82 * expr)
+        };
+        (raw * macros.breath_drive.clamp(0.15, 2.5)).clamp(0.0, 6.5)
+    }
+
+    #[inline]
+    fn effective_bow_velocity_mps(&self, velocity: f32) -> f32 {
+        let base_v = self.patch.bowed.default_bow_velocity_mps.clamp(0.06, 1.2);
+        let vel_v = base_v * (0.32 + 0.82 * velocity.clamp(0.02, 1.0).powf(0.75));
+        let expr = self.cc11_expression.clamp(0.0, 1.0);
+        if let Some(cc2) = self.cc2_breath {
+            (base_v * (0.02 + 1.65 * cc2.clamp(0.0, 1.0)) * (0.55 + 0.45 * velocity))
+                .clamp(0.0, 1.4)
+        } else {
+            (vel_v * (0.18 + 0.82 * expr)).clamp(0.0, 1.4)
+        }
+    }
+
+    /// Triggers a MIDI NoteOn (`note: 0..=127`, `velocity: 0.0..=1.0`). Zero heap allocations!
+    pub fn note_on(&mut self, note: u8, velocity: f32, macros: &DspMacroParams) {
+        let note = note.min(127);
+        if velocity <= 0.0001 {
+            self.note_off(note, macros);
+            return;
+        }
+        let vel = velocity.clamp(0.01, 1.0);
+        self.mark_key_down(note);
+        self.last_note = note as u32;
+        self.last_velocity = vel;
+
+        let bend_semis =
+            self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
+        let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
+        let has_ir = self.patch.body_ir.enabled;
+        let ir_rad = if has_ir {
+            Some(self.patch.body_ir.radiation_gain)
+        } else {
+            None
+        };
+
+        match self.patch.kind {
+            DspInstrumentKind::WindBore => {
+                let slot_idx = self.select_wind_voice_slot(note);
+                let target_hz = midi_note_to_hz(note, bend_semis);
+                let breath_kpa = self.effective_wind_breath_kpa(vel, macros);
+                self.last_breath_kpa = breath_kpa;
+                let emb_offset =
+                    (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                let atk = macros.attack_sec.clamp(0.003, 0.5);
+                self.wind_voices[slot_idx].trigger(
+                    note,
+                    vel,
+                    target_hz,
+                    breath_kpa,
+                    emb_offset,
+                    macros.bell_damping_scale,
+                    eff_vibrato,
+                    atk,
+                    has_ir,
+                    &self.patch.wind,
+                );
+            }
+            DspInstrumentKind::BowedString => {
+                let slot_idx = self.select_bowed_voice_slot(note);
+                let target_hz = midi_note_to_hz(note, bend_semis);
+                let v_bow = self.effective_bow_velocity_mps(vel);
+                let f_bow =
+                    map_drive_to_bow_force(self.patch.bowed.default_bow_force_n, macros.breath_drive);
+                self.last_breath_kpa = f_bow;
+                let emb_offset =
+                    (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                let beta = map_macro_to_bow_beta(self.patch.bowed.bow_beta, emb_offset);
+                let atk = macros.attack_sec.clamp(0.003, 0.5);
+                self.bowed_voices[slot_idx].trigger(
+                    note,
+                    vel,
+                    target_hz,
+                    v_bow,
+                    f_bow,
+                    beta,
+                    macros.bell_damping_scale,
+                    eff_vibrato,
+                    atk,
+                    has_ir,
+                    ir_rad,
+                    &self.patch.bowed,
+                );
+            }
+            DspInstrumentKind::ModalPercussion | DspInstrumentKind::PluckedString => {
+                let slot_idx = self.select_modal_voice_slot(note);
+                let unbent_hz = midi_note_to_hz(note, 0.0);
+                let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
+                let expr_drive = macros.breath_drive * (0.30 + 0.70 * self.cc11_expression);
+                let bright_off =
+                    (macros.embouchure_brightness + 0.30 * self.cc1_mod_wheel).clamp(-1.0, 1.0);
+                let atk = macros.attack_sec.clamp(0.0012, 0.35);
+                let rel = macros.release_sec.clamp(0.012, 3.0);
+                self.modal_voices[slot_idx].trigger(
+                    note,
+                    vel,
+                    unbent_hz,
+                    bend_mult,
+                    expr_drive,
+                    bright_off,
+                    macros.bell_damping_scale,
+                    atk,
+                    rel,
+                    has_ir,
+                    &self.patch.modal,
+                );
+            }
+        }
+    }
+
+    /// Releases a MIDI note (`note: 0..=127`), respecting CC64 Sustain Pedal. Zero heap allocations!
+    pub fn note_off(&mut self, note: u8, macros: &DspMacroParams) {
+        let note = note.min(127);
+        self.mark_key_up(note);
+
+        let rel = macros.release_sec.clamp(0.008, 3.0);
+        for v in self.wind_voices.iter_mut() {
+            if v.active && !v.releasing && v.note == note {
+                if self.sustain_pedal {
+                    v.sustained_by_pedal = true;
+                } else {
+                    v.release(rel);
+                }
+            }
+        }
+        for v in self.bowed_voices.iter_mut() {
+            if v.active && !v.releasing && v.note == note {
+                if self.sustain_pedal {
+                    v.sustained_by_pedal = true;
+                } else {
+                    v.release(rel);
+                }
+            }
+        }
+        for v in self.modal_voices.iter_mut() {
+            if v.active && !v.releasing && v.note == note {
+                if self.sustain_pedal {
+                    v.sustained_by_pedal = true;
+                } else {
+                    v.release(rel);
+                }
+            }
+        }
+    }
+
+    /// Sets normalized MIDI pitch bend in `[-1.0, +1.0]`.
+    pub fn set_pitch_bend(&mut self, bend_norm: f32) {
+        if bend_norm.is_finite() {
+            self.pitch_bend_norm = bend_norm.clamp(-1.0, 1.0);
+        }
+    }
+
+    /// Handles MIDI Control Change (`cc: 0..=127`, `value_norm: 0.0..=1.0`). Zero heap allocations!
+    pub fn control_change(&mut self, cc: u8, value_norm: f32, macros: &DspMacroParams) {
+        let val = if value_norm.is_finite() {
+            value_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match cc {
+            1 => {
+                self.cc1_mod_wheel = val;
+            }
+            2 => {
+                self.cc2_breath = Some(val);
+            }
+            11 => {
+                self.cc11_expression = val;
+            }
+            64 => {
+                let down = val >= 0.5;
+                let was_down = self.sustain_pedal;
+                self.sustain_pedal = down;
+                if was_down && !down {
+                    let rel = macros.release_sec.clamp(0.008, 3.0);
+                    for i in 0..MAX_POLYPHONY {
+                        let note_w = self.wind_voices[i].note;
+                        if self.wind_voices[i].active
+                            && self.wind_voices[i].sustained_by_pedal
+                            && !self.is_key_down(note_w)
+                        {
+                            self.wind_voices[i].sustained_by_pedal = false;
+                            self.wind_voices[i].release(rel);
+                        }
+                        let note_b = self.bowed_voices[i].note;
+                        if self.bowed_voices[i].active
+                            && self.bowed_voices[i].sustained_by_pedal
+                            && !self.is_key_down(note_b)
+                        {
+                            self.bowed_voices[i].sustained_by_pedal = false;
+                            self.bowed_voices[i].release(rel);
+                        }
+                        let note_m = self.modal_voices[i].note;
+                        if self.modal_voices[i].active
+                            && self.modal_voices[i].sustained_by_pedal
+                            && !self.is_key_down(note_m)
+                        {
+                            self.modal_voices[i].sustained_by_pedal = false;
+                            self.modal_voices[i].release(rel);
+                        }
+                    }
+                }
+            }
+            120 => {
+                for v in self.wind_voices.iter_mut() {
+                    v.reset();
+                }
+                for v in self.bowed_voices.iter_mut() {
+                    v.reset();
+                }
+                for v in self.modal_voices.iter_mut() {
+                    v.reset();
+                }
+                self.body_convolver.reset();
+                self.held_keys_lo = 0;
+                self.held_keys_hi = 0;
+                self.sustain_pedal = false;
+            }
+            123 => {
+                self.held_keys_lo = 0;
+                self.held_keys_hi = 0;
+                self.sustain_pedal = false;
+                let rel = macros.release_sec.clamp(0.010, 0.25);
+                for v in self.wind_voices.iter_mut() {
+                    if v.active {
+                        v.sustained_by_pedal = false;
+                        v.release(rel);
+                    }
+                }
+                for v in self.bowed_voices.iter_mut() {
+                    if v.active {
+                        v.sustained_by_pedal = false;
+                        v.release(rel);
+                    }
+                }
+                for v in self.modal_voices.iter_mut() {
+                    if v.active {
+                        v.sustained_by_pedal = false;
+                        v.release(rel);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select_wind_voice_slot(&self, note: u8) -> usize {
+        for (i, v) in self.wind_voices.iter().enumerate() {
+            if v.active && v.note == note {
+                return i;
+            }
+        }
+        for (i, v) in self.wind_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        let mut best_releasing: Option<(usize, f32)> = None;
+        for (i, v) in self.wind_voices.iter().enumerate() {
+            if v.releasing {
+                let lvl = v.current_envelope_level();
+                if best_releasing.is_none_or(|(_, b)| lvl < b) {
+                    best_releasing = Some((i, lvl));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_releasing {
+            return idx;
+        }
+        self.wind_voices
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn select_bowed_voice_slot(&self, note: u8) -> usize {
+        for (i, v) in self.bowed_voices.iter().enumerate() {
+            if v.active && v.note == note {
+                return i;
+            }
+        }
+        for (i, v) in self.bowed_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        let mut best_releasing: Option<(usize, f32)> = None;
+        for (i, v) in self.bowed_voices.iter().enumerate() {
+            if v.releasing {
+                let lvl = v.current_envelope_level();
+                if best_releasing.is_none_or(|(_, b)| lvl < b) {
+                    best_releasing = Some((i, lvl));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_releasing {
+            return idx;
+        }
+        self.bowed_voices
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn select_modal_voice_slot(&self, note: u8) -> usize {
+        for (i, v) in self.modal_voices.iter().enumerate() {
+            if v.active && v.note == note {
+                return i;
+            }
+        }
+        for (i, v) in self.modal_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        let mut best_releasing: Option<(usize, f32)> = None;
+        for (i, v) in self.modal_voices.iter().enumerate() {
+            if v.releasing {
+                let lvl = v.current_envelope_level();
+                if best_releasing.is_none_or(|(_, b)| lvl < b) {
+                    best_releasing = Some((i, lvl));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_releasing {
+            return idx;
+        }
+        self.modal_voices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.current_envelope_level()
+                    .partial_cmp(&b.current_envelope_level())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    /// Renders `out_l.len()` stereo samples into `out_l` and `out_r` (overwriting them).
+    /// Performs ZERO heap allocations.
+    pub fn process_block(
+        &mut self,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        macros: &DspMacroParams,
+    ) {
+        let frames = out_l.len().min(out_r.len());
+        if frames == 0 {
+            return;
+        }
+
+        let sr = self.sample_rate;
+        self.master_gain_smoother
+            .set_target(macros.master_gain.clamp(0.0, 2.5), 0.008, sr);
+
+        let bend_semis =
+            self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
+        let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
+        let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
+        let emb_offset =
+            (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+        let bow_emb_offset =
+            (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+
+        let has_ir = self.patch.body_ir.enabled;
+        let ir_rad = if has_ir {
+            Some(self.patch.body_ir.radiation_gain)
+        } else {
+            None
+        };
+
+        let mut max_drive_metric = 0.0_f32;
+        for i in 0..MAX_POLYPHONY {
+            if self.wind_voices[i].active {
+                let note = self.wind_voices[i].note;
+                let vel = self.wind_voices[i].velocity;
+                let target_hz = midi_note_to_hz(note, bend_semis);
+                let breath_kpa = self.effective_wind_breath_kpa(vel, macros);
+                if !self.wind_voices[i].releasing && breath_kpa > max_drive_metric {
+                    max_drive_metric = breath_kpa;
+                }
+                self.wind_voices[i].update_continuous(
+                    target_hz,
+                    breath_kpa,
+                    emb_offset,
+                    macros.bell_damping_scale,
+                    eff_vibrato,
+                    has_ir,
+                    &self.patch.wind,
+                );
+            }
+            if self.bowed_voices[i].active {
+                let note = self.bowed_voices[i].note;
+                let vel = self.bowed_voices[i].velocity;
+                let target_hz = midi_note_to_hz(note, bend_semis);
+                let v_bow = self.effective_bow_velocity_mps(vel);
+                let f_bow =
+                    map_drive_to_bow_force(self.patch.bowed.default_bow_force_n, macros.breath_drive);
+                let beta = map_macro_to_bow_beta(self.patch.bowed.bow_beta, bow_emb_offset);
+                if !self.bowed_voices[i].releasing && f_bow > max_drive_metric {
+                    max_drive_metric = f_bow;
+                }
+                self.bowed_voices[i].update_continuous(
+                    target_hz,
+                    v_bow,
+                    f_bow,
+                    beta,
+                    macros.bell_damping_scale,
+                    eff_vibrato,
+                    has_ir,
+                    ir_rad,
+                    &self.patch.bowed,
+                );
+            }
+        }
+        self.last_breath_kpa = max_drive_metric;
+
+        let rev_mix = macros.reverb_mix.clamp(0.0, 1.0);
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+
+        for n in 0..frames {
+            let mut dry_l = 0.0_f32;
+            let mut dry_r = 0.0_f32;
+            let mut send_l = 0.0_f32;
+            let mut send_r = 0.0_f32;
+
+            for v in self.wind_voices.iter_mut() {
+                if v.active {
+                    let (dl, dr, sl, sr_s) = v.render_sample();
+                    dry_l += dl;
+                    dry_r += dr;
+                    send_l += sl;
+                    send_r += sr_s;
+                }
+            }
+            for v in self.bowed_voices.iter_mut() {
+                if v.active {
+                    let (dl, dr, sl, sr_s) = v.render_sample();
+                    dry_l += dl;
+                    dry_r += dr;
+                    send_l += sl;
+                    send_r += sr_s;
+                }
+            }
+            for v in self.modal_voices.iter_mut() {
+                if v.active {
+                    let (dl, dr, sl, sr_s) = v.render_sample(bend_mult, eff_vibrato * 0.35);
+                    dry_l += dl;
+                    dry_r += dr;
+                    send_l += sl;
+                    send_r += sr_s;
+                }
+            }
+
+            // Shared stereo 3D Vibro-Acoustic Body FIR Convolver bus (runs once for all 16 voices!)
+            let (conv_l, conv_r) = self.body_convolver.process_stereo(send_l, send_r);
+            let sum_l = dry_l + conv_l;
+            let sum_r = dry_r + conv_r;
+
+            // Studio chamber reverb + 1850 Hz presence EQ bus
+            let (wet_l, wet_r) = self.reverb.process_stereo(sum_l, sum_r, rev_mix);
+
+            let g = self.master_gain_smoother.next_sample();
+            let final_l = soft_master_limit(wet_l * g);
+            let final_r = soft_master_limit(wet_r * g);
+
+            out_l[n] = final_l;
+            out_r[n] = final_r;
+
+            peak_l = peak_l.max(final_l.abs());
+            peak_r = peak_r.max(final_r.abs());
+        }
+
+        self.last_peak_l = peak_l.max(self.last_peak_l * 0.85);
+        self.last_peak_r = peak_r.max(self.last_peak_r * 0.85);
+    }
+
+    /// Returns a lock-free telemetry snapshot for UI meters & active keyboard display.
+    pub fn telemetry(&self) -> DspTelemetry {
+        let mut lo = 0_u64;
+        let mut hi = 0_u64;
+        let mut active_count = 0_u32;
+
+        for v in self.wind_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if !v.releasing {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+        for v in self.bowed_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if !v.releasing {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+        for v in self.modal_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if !v.releasing && v.current_envelope_level() > 1.0e-3 {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+
+        DspTelemetry {
+            active_notes_lo: lo,
+            active_notes_hi: hi,
+            active_voice_count: active_count,
+            last_note: self.last_note,
+            last_velocity: self.last_velocity,
+            current_breath_kpa: self.last_breath_kpa,
+            peak_l: self.last_peak_l,
+            peak_r: self.last_peak_r,
+        }
+    }
+}
+
+#[inline(always)]
+fn soft_master_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = ax - 0.85;
+        let compressed = 0.85 + 0.15 * (excess / 0.15).tanh();
+        compressed.copysign(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    fn dtft_magnitude_at(signal: &[f32], freq_hz: f32, sample_rate: f32) -> f32 {
+        let n = signal.len();
+        if n < 8 {
+            return 0.0;
+        }
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let sr = sample_rate as f64;
+        let f = freq_hz as f64;
+        let n_minus_1 = (n - 1) as f64;
+        for (i, &s) in signal.iter().enumerate() {
+            let hann =
+                0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / n_minus_1).cos());
+            let w = (s as f64) * hann;
+            let phase = 2.0 * std::f64::consts::PI * f * (i as f64) / sr;
+            re += w * phase.cos();
+            im -= w * phase.sin();
+        }
+        ((re * re + im * im).sqrt() / (n as f64)) as f32
+    }
+
+    fn find_peak_frequency(signal: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> f32 {
+        let mut best_f = f_lo;
+        let mut best_mag = -1.0_f32;
+        let mut f = f_lo;
+        while f <= f_hi {
+            let mag = dtft_magnitude_at(signal, f, sample_rate);
+            if mag > best_mag {
+                best_mag = mag;
+                best_f = f;
+            }
+            f += 0.25;
+        }
+        best_f
+    }
+
+    fn synthesize_cello_body_ir_48k() -> Vec<f32> {
+        let mut ir = vec![0.0_f32; 4096];
+        for (i, s) in ir.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            let env_air = (-t / 0.026).exp() * (1.0 - (-t / 0.0012).exp());
+            let env_wood = (-t / 0.016).exp();
+            let env_bh = (-t / 0.0065).exp();
+            let tail_win = if i >= 3712 {
+                let u = (i - 3712) as f32 / 384.0;
+                0.5 * (1.0 + (std::f32::consts::PI * u).cos())
+            } else {
+                1.0
+            };
+            let raw = 0.055 * env_air * (TAU * 98.0 * t).sin()
+                + 0.042 * env_wood * (TAU * 192.0 * t + 0.3).sin()
+                + 0.026 * env_wood * (TAU * 310.0 * t + 1.1).sin()
+                + 0.022 * env_bh * (TAU * 2150.0 * t).sin();
+            *s = raw * tail_win;
+        }
+        ir
+    }
+
+    fn render_seconds(
+        engine: &mut DspEngine,
+        seconds: f32,
+        macros: &DspMacroParams,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let total_frames = (seconds * engine.sample_rate()).round() as usize;
+        let mut out_l = vec![0.0_f32; total_frames];
+        let mut out_r = vec![0.0_f32; total_frames];
+        let block = 128;
+        let mut offset = 0;
+        while offset < total_frames {
+            let end = (offset + block).min(total_frames);
+            engine.process_block(&mut out_l[offset..end], &mut out_r[offset..end], macros);
+            offset = end;
+        }
+        (out_l, out_r)
+    }
+
+    #[test]
+    fn all_instrument_families_including_bowed_and_whoopee_produce_clean_click_free_audio() {
+        let cello_ir = synthesize_cello_body_ir_48k();
+        let patches = [
+            ("clarinet_reed", ActiveDspPatch::clarinet()),
+            ("brass_lip", ActiveDspPatch::brass_cornet()),
+            ("flute_jet", ActiveDspPatch::concert_flute()),
+            (
+                "cremonese_cello_ir",
+                ActiveDspPatch::cremonese_cello().with_body_ir(&cello_ir, 48_000.0, 1.22, 0xCE110),
+            ),
+            ("arched_bar", ActiveDspPatch::marimba()),
+            ("plate", ActiveDspPatch::metallophone_plate()),
+            (
+                "plucked_string_ir",
+                ActiveDspPatch::plucked_string().with_body_ir(&cello_ir, 48_000.0, 1.15, 0x17FE),
+            ),
+            ("whoopee_flatulophone", ActiveDspPatch::whoopee_flatulophone()),
+        ];
+
+        for &(label, ref patch) in &patches {
+            for &sr in &[44_100.0_f32, 48_000.0, 96_000.0] {
+                let mut engine = DspEngine::new();
+                engine.initialize(sr);
+                engine.set_patch(patch.clone());
+
+                let macros = DspMacroParams {
+                    release_sec: 0.08,
+                    ..DspMacroParams::default()
+                };
+
+                let test_note = if label.starts_with("whoopee") || label.starts_with("cremonese") {
+                    45 // A2 = 110 Hz (idiomatic cello/whoopee baritone register)
+                } else {
+                    69 // A4 = 440 Hz
+                };
+
+                engine.note_on(test_note, 0.85, &macros);
+                let (sustain_l, sustain_r) = render_seconds(&mut engine, 0.35, &macros);
+
+                let mut max_amp = 0.0_f32;
+                let mut max_step_delta = 0.0_f32;
+                let mut prev = 0.0_f32;
+                for i in 0..sustain_l.len() {
+                    let l = sustain_l[i];
+                    let r = sustain_r[i];
+                    assert!(l.is_finite() && r.is_finite(), "{label} NaN/Inf at sr={sr}");
+                    max_amp = max_amp.max(l.abs()).max(r.abs());
+                    let step = (l - prev).abs();
+                    if step > max_step_delta {
+                        max_step_delta = step;
+                    }
+                    prev = l;
+                }
+                assert!(
+                    max_amp > 0.015,
+                    "{label} at sr={sr} was too quiet: max_amp={max_amp}"
+                );
+                assert!(
+                    sustain_l[0].abs() < 0.05 && max_step_delta < 0.45,
+                    "{label} at sr={sr} had click step: s0={}, max_step={max_step_delta}",
+                    sustain_l[0]
+                );
+
+                engine.note_off(test_note, &macros);
+                let (rel_l, rel_r) = render_seconds(&mut engine, 2.2, &macros);
+                let tail_window = 512.min(rel_l.len());
+                let mut tail_peak = 0.0_f32;
+                for i in (rel_l.len() - tail_window)..rel_l.len() {
+                    assert!(rel_l[i].is_finite() && rel_r[i].is_finite());
+                    tail_peak = tail_peak.max(rel_l[i].abs()).max(rel_r[i].abs());
+                }
+                assert!(
+                    tail_peak < 5.0e-4,
+                    "{label} at sr={sr} did not decay after NoteOff: tail_peak={tail_peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bowed_cello_open_strings_c2_g2_a3_pitch_accuracy_and_schelleng_regimes() {
+        let sr = 48_000.0;
+        let cello_ir = synthesize_cello_body_ir_48k();
+        let cello_patch =
+            ActiveDspPatch::cremonese_cello().with_body_ir(&cello_ir, 48_000.0, 1.22, 0x0CE1_1044);
+
+        let macros = DspMacroParams {
+            vibrato_depth: 0.0,
+            reverb_mix: 0.0,
+            ..DspMacroParams::default()
+        };
+
+        // Verify concert cello open strings: C2 (MIDI 36 = 65.41 Hz), G2 (MIDI 43 = 98.00 Hz), A3 (MIDI 57 = 220.00 Hz), A4 (MIDI 69 = 440.00 Hz)
+        for &(note, expected_hz) in &[(36_u8, 65.41_f32), (43, 98.00), (57, 220.00), (69, 440.00)] {
+            let mut engine = DspEngine::new();
+            engine.initialize(sr);
+            engine.set_patch(cello_patch.clone());
+            engine.note_on(note, 0.85, &macros);
+            let (buf, _) = render_seconds(&mut engine, 0.55, &macros);
+            let steady = &buf[(0.08 * sr) as usize..(0.52 * sr) as usize];
+            let pk = find_peak_frequency(steady, sr, expected_hz - 6.0, expected_hz + 6.0);
+            assert!(
+                (pk - expected_hz).abs() <= 1.2,
+                "Bowed Cello MIDI {note} expected {expected_hz:.2} Hz, got {pk:.2} Hz"
+            );
+        }
+
+        // Verify Schelleng bow-force regimes (`Flautando` -> `Helmholtz` -> `Raucous`) via `breath_drive` macro!
+        let mut engine = DspEngine::new();
+        engine.initialize(sr);
+        engine.set_patch(cello_patch);
+
+        let flaut_macros = DspMacroParams {
+            breath_drive: 0.24,
+            ..macros
+        };
+        engine.note_on(43, 0.85, &flaut_macros);
+        assert_eq!(engine.bowed_voices[0].last_regime, BowedRegime::Flautando);
+
+        let helm_macros = DspMacroParams {
+            breath_drive: 1.0,
+            ..macros
+        };
+        engine.note_on(43, 0.85, &helm_macros);
+        assert_eq!(engine.bowed_voices[0].last_regime, BowedRegime::Helmholtz);
+
+        let rauc_macros = DspMacroParams {
+            breath_drive: 1.95,
+            ..macros
+        };
+        engine.note_on(43, 0.85, &rauc_macros);
+        assert_eq!(engine.bowed_voices[0].last_regime, BowedRegime::Raucous);
+    }
+
+    #[test]
+    fn whoopee_flatulophone_plays_pitched_rosenberg_squelch_melodies() {
+        let sr = 48_000.0;
+        let mut engine = DspEngine::new();
+        engine.initialize(sr);
+        engine.set_patch(ActiveDspPatch::whoopee_flatulophone());
+
+        // 1. With vibrato/flutter at 0.0, MIDI notes lock to exact concert pitch (`C2 = 65.41 Hz`, `C3 = 130.81 Hz`, `C4 = 261.63 Hz`)
+        let steady_macros = DspMacroParams {
+            vibrato_depth: 0.0,
+            reverb_mix: 0.0,
+            ..DspMacroParams::default()
+        };
+        for &(note, expected_hz) in &[(36_u8, 65.41_f32), (48, 130.81), (60, 261.63)] {
+            engine.reset();
+            engine.note_on(note, 0.90, &steady_macros);
+            let (buf, _) = render_seconds(&mut engine, 0.50, &steady_macros);
+            let steady = &buf[(0.06 * sr) as usize..(0.46 * sr) as usize];
+            let pk = find_peak_frequency(steady, sr, expected_hz - 5.0, expected_hz + 5.0);
+            assert!(
+                (pk - expected_hz).abs() <= 1.2,
+                "Whoopee MIDI {note} expected {expected_hz:.2} Hz, got {pk:.2} Hz"
+            );
+            // Rich Rosenberg saw-pulse harmonics: H2 & H3 must carry substantial energy!
+            let h1 = dtft_magnitude_at(steady, expected_hz, sr);
+            let h2 = dtft_magnitude_at(steady, expected_hz * 2.0, sr);
+            let h3 = dtft_magnitude_at(steady, expected_hz * 3.0, sr);
+            assert!(
+                h2 > h1 * 0.25 && h3 > h1 * 0.15,
+                "Whoopee Rosenberg saw-pulse should have strong H2/H3 buzz (h1={h1}, h2={h2}, h3={h3})"
+            );
+        }
+
+        // 2. With default `vibrato_depth = 0.20`, lip flutter + formant squelch produces lively modulation without clipping
+        engine.reset();
+        let live_macros = DspMacroParams::default();
+        engine.note_on(40, 0.92, &live_macros);
+        let (l, r) = render_seconds(&mut engine, 0.40, &live_macros);
+        assert!(l.iter().chain(r.iter()).all(|x| x.is_finite() && x.abs() <= 1.0));
+    }
+
+    #[test]
+    fn concert_pitch_accuracy_a4_440hz_and_c4_261_63hz_across_all_families() {
+        let patches = [
+            ("clarinet_reed", ActiveDspPatch::clarinet()),
+            ("brass_lip", ActiveDspPatch::brass_cornet()),
+            ("flute_jet", ActiveDspPatch::concert_flute()),
+            ("bowed_cello", ActiveDspPatch::cremonese_cello()),
+            ("marimba", ActiveDspPatch::marimba()),
+            ("plucked_string", ActiveDspPatch::plucked_string()),
+            ("whoopee_flatulophone", ActiveDspPatch::whoopee_flatulophone()),
+        ];
+
+        let sr = 48_000.0;
+        let macros = DspMacroParams {
+            vibrato_depth: 0.0,
+            reverb_mix: 0.0,
+            ..DspMacroParams::default()
+        };
+
+        for &(label, ref patch) in &patches {
+            let mut engine = DspEngine::new();
+            engine.initialize(sr);
+            engine.set_patch(patch.clone());
+            engine.note_on(69, 0.85, &macros);
+            let (buf_a4, _) = render_seconds(&mut engine, 0.45, &macros);
+            let steady_a4 = &buf_a4[(0.05 * sr) as usize..(0.42 * sr) as usize];
+            let peak_a4 = find_peak_frequency(steady_a4, sr, 430.0, 450.0);
+            assert!(
+                (peak_a4 - 440.0).abs() <= 1.5,
+                "{label} A4 (MIDI 69) expected ~440.0 Hz, got {peak_a4:.2} Hz"
+            );
+
+            engine.reset();
+            engine.note_on(60, 0.85, &macros);
+            let (buf_c4, _) = render_seconds(&mut engine, 0.45, &macros);
+            let steady_c4 = &buf_c4[(0.05 * sr) as usize..(0.42 * sr) as usize];
+            let peak_c4 = find_peak_frequency(steady_c4, sr, 254.0, 270.0);
+            assert!(
+                (peak_c4 - 261.63).abs() <= 1.5,
+                "{label} C4 (MIDI 60) expected ~261.63 Hz, got {peak_c4:.2} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn nyquist_safety_high_midi_note_108_has_zero_aliasing_above_0_48_sr() {
+        let patches = [
+            ("clarinet_reed", ActiveDspPatch::clarinet()),
+            ("brass_lip", ActiveDspPatch::brass_cornet()),
+            ("bowed_cello", ActiveDspPatch::cremonese_cello()),
+            ("metallophone_plate", ActiveDspPatch::metallophone_plate()),
+            ("plucked_string", ActiveDspPatch::plucked_string()),
+            ("whoopee_flatulophone", ActiveDspPatch::whoopee_flatulophone()),
+        ];
+
+        for &sr in &[44_100.0_f32, 48_000.0] {
+            let macros = DspMacroParams {
+                vibrato_depth: 0.0,
+                reverb_mix: 0.0,
+                ..DspMacroParams::default()
+            };
+
+            for &(label, ref patch) in &patches {
+                let mut engine = DspEngine::new();
+                engine.initialize(sr);
+                engine.set_patch(patch.clone());
+
+                engine.note_on(108, 0.90, &macros);
+                let (buf, _) = render_seconds(&mut engine, 0.28, &macros);
+                let steady = &buf[(0.04 * sr) as usize..(0.26 * sr) as usize];
+
+                let fund_mag = dtft_magnitude_at(steady, 4186.01, sr);
+                assert!(
+                    fund_mag > 5.0e-4,
+                    "{label} MIDI 108 missing 4186 Hz fundamental at sr={sr} (mag={fund_mag})"
+                );
+
+                let f_start = 0.482 * sr;
+                let f_end = 0.498 * sr;
+                let mut max_hi = 0.0_f32;
+                let mut f = f_start;
+                while f <= f_end {
+                    let m = dtft_magnitude_at(steady, f, sr);
+                    max_hi = max_hi.max(m);
+                    f += 25.0;
+                }
+                assert!(
+                    max_hi < fund_mag * 0.02 && max_hi < 2.5e-4,
+                    "{label} at sr={sr} leaked energy above 0.48*sr: max_hi={max_hi}, fund={fund_mag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn midi_pitch_bend_cc1_cc2_cc11_cc64_and_24_note_voice_stealing_are_clean() {
+        let sr = 48_000.0;
+        let cello_ir = synthesize_cello_body_ir_48k();
+        let mut engine = DspEngine::new();
+        engine.initialize(sr);
+        engine.set_patch(
+            ActiveDspPatch::cremonese_cello().with_body_ir(&cello_ir, 48_000.0, 1.22, 0xCE110),
+        );
+
+        let macros = DspMacroParams {
+            vibrato_depth: 0.0,
+            reverb_mix: 0.12,
+            ..DspMacroParams::default()
+        };
+
+        // 1. Pitch bend +1.0 (+2 semitones): MIDI 57 (A3 = 220 Hz) -> B3 (~246.94 Hz)
+        engine.set_pitch_bend(1.0);
+        engine.note_on(57, 0.85, &macros);
+        let (bent_l, _) = render_seconds(&mut engine, 0.40, &macros);
+        let bent_peak = find_peak_frequency(&bent_l[3200..18000], sr, 238.0, 256.0);
+        assert!(
+            (bent_peak - 246.94).abs() < 1.5,
+            "Pitch-bent Cello A3 (+2 st -> B3) expected ~246.94 Hz, got {bent_peak:.2} Hz"
+        );
+        engine.set_pitch_bend(0.0);
+
+        // 2. CC1, CC2, CC11, CC64 sustain pedal on BowedString
+        engine.control_change(1, 0.85, &macros);
+        engine.control_change(2, 0.90, &macros);
+        engine.control_change(11, 0.75, &macros);
+        engine.control_change(64, 1.0, &macros);
+
+        engine.note_off(57, &macros);
+        let (ped_l, ped_r) = render_seconds(&mut engine, 0.25, &macros);
+        let ped_rms = (ped_l.iter().map(|x| x * x).sum::<f32>() / ped_l.len() as f32).sqrt();
+        assert!(
+            ped_rms > 0.01,
+            "CC64 sustain pedal failed to hold bowed note (rms={ped_rms})"
+        );
+        assert!(ped_r.iter().all(|x| x.is_finite()));
+
+        engine.control_change(64, 0.0, &macros);
+        let _ = render_seconds(&mut engine, 1.6, &macros);
+        assert_eq!(engine.telemetry().active_voice_count, 0);
+
+        // 3. Stress-test 24-note rapid arpeggio (> MAX_POLYPHONY = 16) across Wind, Bowed+IR, and Modal
+        for patch in [
+            ActiveDspPatch::whoopee_flatulophone(),
+            ActiveDspPatch::cremonese_cello().with_body_ir(&cello_ir, 48_000.0, 1.22, 0xCE110),
+            ActiveDspPatch::plucked_string().with_body_ir(&cello_ir, 48_000.0, 1.15, 0x17FE),
+        ] {
+            engine.reset();
+            engine.set_patch(patch);
+            for step in 0..24_u8 {
+                let note = 40 + step;
+                engine.note_on(note, 0.75, &macros);
+                let (blk_l, blk_r) = render_seconds(&mut engine, 0.015, &macros);
+                for (&l, &r) in blk_l.iter().zip(blk_r.iter()) {
+                    assert!(l.is_finite() && r.is_finite(), "Voice stealing produced NaN/Inf");
+                    assert!(
+                        l.abs() <= 1.05 && r.abs() <= 1.05,
+                        "Voice stealing clipped: {l}, {r}"
+                    );
+                }
+            }
+            assert!(engine.telemetry().active_voice_count <= MAX_POLYPHONY as u32);
+            engine.control_change(123, 0.0, &macros);
+            let (end_l, _) = render_seconds(&mut engine, 1.8, &macros);
+            assert!(end_l.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn tmm_cylindrical_clarinet_muted_brass_and_all_factory_presets_synthesize_cleanly() {
+        let clar = WindBorePatch::default_clarinet();
+        assert!(clar.mode_count >= 2);
+        let ratio_2_1 = clar.resonant_modes_hz[1] / clar.resonant_modes_hz[0];
+        assert!(ratio_2_1 > 2.5 && ratio_2_1 < 3.4);
+
+        let solved_clar = self::wind::solve_playable_wind_voice(&clar, 2.8, 261.63, 0.0, 1.0);
+        assert!(solved_clar.active);
+        assert!(solved_clar.harmonic_weights[2] > solved_clar.harmonic_weights[1] * 1.25);
+
+        let mut cornet_open = ActiveDspPatch::brass_cornet().wind;
+        cornet_open.mute_factor = 0.0;
+        let mut cornet_muted = cornet_open.clone();
+        cornet_muted.mute_factor = 0.80;
+
+        let s_open = self::wind::solve_playable_wind_voice(&cornet_open, 3.0, 392.0, 0.0, 1.0);
+        let s_mute = self::wind::solve_playable_wind_voice(&cornet_muted, 3.0, 392.0, 0.0, 1.0);
+        assert!(s_mute.formant_hz > s_open.formant_hz * 1.3 && s_mute.formant_q > s_open.formant_q);
+
+        let mut natural_horn = cornet_open.clone();
+        natural_horn.harmonic_lock_mode = true;
+        let m1 = natural_horn.resonant_modes_hz[1];
+        let s_locked =
+            self::wind::solve_playable_wind_voice(&natural_horn, 3.0, m1 * 1.04, 0.0, 1.0);
+        assert!((s_locked.pitch_hz - m1).abs() < m1 * 0.02);
+
+        // Verify every factory `.meshvst` preset converts via `to_active_dsp_patch()` and plays A4 = 440 Hz!
+        let sr = 48_000.0;
+        let macros = DspMacroParams {
+            vibrato_depth: 0.0,
+            reverb_mix: 0.08,
+            ..DspMacroParams::default()
+        };
+        for preset in crate::preset::factory_presets() {
+            let mut engine = DspEngine::new();
+            engine.initialize(sr);
+            engine.set_patch(preset.to_active_dsp_patch());
+
+            let mut out_l = [0.0_f32; 256];
+            let mut out_r = [0.0_f32; 256];
+            engine.note_on(69, 0.85, &macros);
+            engine.process_block(&mut out_l, &mut out_r, &macros);
+            engine.set_pitch_bend(0.25);
+            engine.control_change(1, 0.5, &macros);
+            engine.control_change(2, 0.8, &macros);
+            engine.control_change(64, 1.0, &macros);
+            engine.note_off(69, &macros);
+            engine.control_change(64, 0.0, &macros);
+            engine.process_block(&mut out_l, &mut out_r, &macros);
+            let _ = engine.telemetry();
+
+            engine.reset();
+            engine.note_on(69, 0.85, &macros);
+            let (buf, _) = render_seconds(&mut engine, 0.45, &macros);
+            let peak_f = find_peak_frequency(&buf[3200..19000], sr, 430.0, 450.0);
+            assert!(
+                (peak_f - 440.0).abs() <= 1.5,
+                "Factory preset '{}' A4 expected ~440 Hz, got {peak_f:.2} Hz",
+                preset.name
+            );
+        }
+    }
+}

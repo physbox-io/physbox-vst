@@ -1,0 +1,154 @@
+# Publishes a tagged release to the private GCS bucket that api.physbox.io
+# serves downloads from (`GET /api/downloads?product=vst`).
+#
+# Why a third workflow rather than an upload step inside each build:
+# manifest.json names every platform in the release, so if the Windows and Linux
+# jobs each wrote it they would race and the loser's platform would vanish from
+# the manifest. Publishing once, after both builds have finished, makes that
+# impossible rather than unlikely.
+#
+# Binaries are published to `gs://physbox-downloads/vst/` rather than attached
+# to a public GitHub release so signed-in PhysBox accounts receive short-lived
+# V4 signed URLs minted per click by `api.physbox.io`, matching PhysBox Native
+# and Volt Native.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # for Workload Identity Federation
+
+env:
+  BUCKET: physbox-downloads
+  # PhysBox VST shares `physbox-downloads` with PhysBox Native (bucket root) and
+  # Volt Native (`volt/`). Everything this workflow writes goes under `vst/`,
+  # matching `PRODUCT_PREFIX.vst = 'vst/'` in `physbox_api/src/routes/downloads.ts`.
+  PREFIX: vst
+  WIF_PROVIDER: projects/454740079598/locations/global/workloadIdentityPools/github/providers/physbox-io
+  RELEASE_SA: physbox-release@cuke-cool.iam.gserviceaccount.com
+
+jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
+    secrets: inherit
+
+  linux:
+    uses: ./.github/workflows/linux.yml
+    secrets: inherit
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: version
+        run: |
+          version="${GITHUB_REF#refs/tags/v}"
+          if [ "$version" = "$GITHUB_REF" ]; then
+            echo "::error::Release runs from a v* tag; got $GITHUB_REF"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Publishing $version"
+
+      # Both build jobs upload under physbox-vst-<os>-<version>; merge them
+      # into one flat directory.
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: physbox-vst-*
+          path: incoming
+          merge-multiple: true
+
+      - name: Build the manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p upload
+
+          win_zip=$(find incoming -name 'PhysBox-VST-*-windows-x64.zip' | head -1)
+          linux_tar=$(find incoming -name 'PhysBox-VST-*-linux-x86_64.tar.gz' | head -1)
+          for f in "$win_zip" "$linux_tar"; do
+            if [ -z "$f" ] || [ ! -f "$f" ]; then
+              echo "::error::A platform artifact is missing; refusing to publish a partial release"
+              find incoming -type f | sed 's/^/  /'
+              exit 1
+            fi
+          done
+
+          cp "$win_zip" "$linux_tar" upload/
+
+          entry() {
+            printf '{"platform":"%s","object":"%s/%s/%s","filename":"%s","size":%s,"sha256":"%s"}' \
+              "$1" "$PREFIX" "$VERSION" "$(basename "$2")" "$(basename "$2")" \
+              "$(stat -c%s "$2")" "$(sha256sum "$2" | cut -d' ' -f1)"
+          }
+
+          printf '{"version":"%s","builds":[%s,%s]}\n' \
+            "$VERSION" \
+            "$(entry windows "$win_zip")" \
+            "$(entry linux "$linux_tar")" > upload/manifest.json
+
+          python3 -m json.tool upload/manifest.json
+          ls -lh upload/
+
+      # Workload Identity Federation: no long-lived key anywhere. The provider
+      # accepts tokens from repositories under the physbox-io owner, and the
+      # service account's IAM policy explicitly binds physbox-io/physbox-vst.
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.RELEASE_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      # Binaries go up before the manifest, never the other way round: the
+      # manifest is what the API serves, so publishing it first would advertise
+      # objects that are still uploading.
+      - name: Upload builds
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+
+          for f in upload/*; do
+            [ "$(basename "$f")" = "manifest.json" ] && continue
+            gcloud storage cp "$f" "gs://$BUCKET/$PREFIX/$VERSION/$(basename "$f")"
+          done
+
+      - name: Publish the manifest
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+
+          # Cache-Control: no-store because the API caches the manifest itself
+          # for a minute; a CDN or client copy on top of that would keep serving
+          # the previous release well after this one shipped.
+          gcloud storage cp upload/manifest.json "gs://$BUCKET/$PREFIX/$VERSION/manifest.json"
+          gcloud storage cp upload/manifest.json "gs://$BUCKET/$PREFIX/manifest.json" \
+            --cache-control="no-store"
+
+          echo "Published $VERSION to gs://$BUCKET/$PREFIX"
+          gcloud storage ls -l "gs://$BUCKET/$PREFIX/$VERSION/"
+
+      - name: Summary
+        run: |
+          {
+            echo "### PhysBox VST ${{ steps.version.outputs.version }} published"
+            echo
+            echo '```json'
+            cat upload/manifest.json
+            echo '```'
+            echo
+            echo "Served via \`GET https://api.physbox.io/api/downloads?product=vst\` to signed-in accounts."
+          } >> "$GITHUB_STEP_SUMMARY"

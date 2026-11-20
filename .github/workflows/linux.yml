@@ -1,0 +1,138 @@
+# Builds, lints, tests and packages the Linux Standalone, VST3 and CLAP targets.
+#
+# Unlike the C++ desktop repos (which compile MuJoCo/Manifold/curl over ~70 min
+# and skip unchanged trees via .build-fingerprint), this Rust workspace builds
+# cleanly from source in ~3-5 minutes with Swatinem/rust-cache@v2, so every CI
+# run compiles and executes the full zero-allocation DSP & preset test suites.
+
+name: Linux
+
+on:
+  push:
+    branches: [main]
+    # NOT tags. release.yml calls this workflow on a tag via workflow_call, so
+    # listening for tags here too would run every release build twice.
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  # Read-only, and must not exceed release.yml's grant.
+  contents: read
+
+jobs:
+  build:
+    # Pinned to 22.04 on purpose: the compiled .vst3 / .clap / standalone
+    # binaries inherit the runner's glibc floor, and building on 24.04 would
+    # refuse to load in DAWs on Ubuntu 22.04 / Debian 12 studio machines.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: version
+        run: |
+          cargo_version=$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+            [ "$version" = "$cargo_version" ] || echo "::warning::Tag v$version does not match Cargo.toml version $cargo_version"
+          else
+            version="$cargo_version+$(git rev-parse --short HEAD)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Check committed inputs are present
+        run: |
+          missing=0
+          for f in \
+            Cargo.toml \
+            Cargo.lock \
+            LICENSE \
+            LICENSE-GPL3 \
+            .cargo/config.toml \
+            presets/01_grenadilla_clarinet.meshvst \
+            presets/02_spun_brass_cornet.meshvst \
+            presets/03_silver_concert_flute.meshvst \
+            presets/04_cremonese_bowed_cello.meshvst \
+            presets/05_rosewood_marimba.meshvst \
+            presets/06_steel_carillon.meshvst \
+            presets/07_soundbox_bronze_lyre.meshvst \
+            presets/08_whoopee_flatulophone.meshvst
+          do
+            if [ ! -f "$f" ]; then echo "::error::Missing from a clean checkout: $f"; missing=1; fi
+          done
+          [ "$missing" = "0" ] || exit 1
+          echo "All required inputs present."
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev libjack-jackd2-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-icccm4-dev \
+            libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (all features + GPL-free standalone)
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --no-default-features --features standalone -- -D warnings
+
+      - name: Run test suites
+        run: cargo test --release --all-features
+
+      # Build standalone with --no-default-features --features standalone so the
+      # shipped desktop executable does not link vst3-sys (pure PPPL-1.0).
+      - name: Build standalone synthesizer
+        run: cargo build --release --no-default-features --features standalone --bin mesh_acoustic_vst
+
+      - name: Bundle VST3 and CLAP plugins
+        run: cargo xtask bundle mesh_acoustic_vst --release
+
+      - name: Package
+        run: scripts/package-linux.sh --version "${{ steps.version.outputs.version }}"
+
+      - name: Verify packaged archive
+        run: |
+          set -euo pipefail
+          archive="dist/PhysBox-VST-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+          test -f "$archive" || { echo "::error::Missing archive $archive"; exit 1; }
+          listing=$(tar -tzf "$archive")
+          for expected in \
+            "mesh_acoustic_vst" \
+            "mesh_acoustic_vst.clap" \
+            "mesh_acoustic_vst.vst3/Contents/x86_64-linux/mesh_acoustic_vst.so" \
+            "presets/01_grenadilla_clarinet.meshvst" \
+            "presets/08_whoopee_flatulophone.meshvst" \
+            "LICENSE" \
+            "LICENSE-GPL3" \
+            "README.txt"
+          do
+            echo "$listing" | grep -qF "$expected" \
+              || { echo "::error::Archive missing $expected"; exit 1; }
+          done
+          echo "Archive verified cleanly."
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: physbox-vst-linux-${{ steps.version.outputs.version }}
+          path: dist/PhysBox-VST-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,19 @@
+# Rust / Cargo build outputs
+/target/
+
+# Packaged release archives & staging directories
+/dist/
+/incoming/
+/upload/
+
+# Standalone probe & diagnostic logs
+*.log
+
+# Local environment / IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+.xcb-stubs/
+.pkgconfig/

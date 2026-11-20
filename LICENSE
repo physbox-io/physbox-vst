@@ -1,0 +1,114 @@
+PhysBox Permissive Public License (PPPL-1.0)
+Copyright (c) 2026 PhysBox Contributors and Authors. All Rights Reserved.
+
+================================================================================
+1. PERMISSION AND SCOPE
+================================================================================
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to access,
+execute, and use the Software for personal, educational, research, and commercial
+purposes, including the generation, performance, recording, export, and commercial
+utilization of output artifacts (such as audio recordings, synthesized stems,
+musical compositions, sound design, live performances, `.meshvst` instrument
+presets, Vibro-Acoustic impulse responses, schematics, simulation results,
+3D meshes, CAD models, STL files, SVG paths, PCB layouts, toolpaths, CNC G-code,
+and laser cutter instructions).
+
+================================================================================
+2. PERMITTED COMMERCIAL USE OF OUTPUTS
+================================================================================
+You are fully permitted, on a worldwide, perpetual, irrevocable, royalty-free
+basis, to:
+(a) Use the Software to perform, synthesize, record, produce, mix, master, and
+    release musical compositions, soundtracks, sample packs, sound effects, audio
+    stems, `.meshvst` instrument patches, and physical or digital products for
+    commercial sale, streaming, broadcast, sync licensing, or distribution.
+(b) Sell, distribute, and monetize any music, audio recordings, sound design,
+    instrument presets, physical workpieces, milled PCBs, laser-cut materials,
+    3D printed parts, or digital designs produced using the Software, without
+    owing any royalties or attribution on those creative or manufactured outputs.
+
+================================================================================
+3. ATTRIBUTION & RESTRICTIONS ON SOFTWARE FORKING / REDISTRIBUTION
+================================================================================
+(a) Attribution: The above copyright notice and this permission notice must be
+    retained in all copies or substantial portions of the Software, documentation,
+    and derivative materials.
+(b) No Standalone Forking or Hosted Service Redistribution: Subject to Section 5
+    below, you may NOT redistribute, sublicense, re-brand, or host the Software
+    or its source code as a standalone, competing software product, commercial
+    plugin distribution, SaaS platform, web service, or forked distribution
+    without explicit prior written authorization from the copyright holders.
+(c) Brand Protection: The names "PhysBox", "PhysBox VST", "Mesh Acoustic VST",
+    "Etch", "Volt", "Mesh", "Flux", or the names of their contributors may not
+    be used to endorse or promote third-party products without specific prior
+    written permission.
+
+================================================================================
+4. STRICT DISCLAIMER OF LIABILITY, HEARING / AUDIO LEVEL & HARDWARE WARNING
+================================================================================
+THE SOFTWARE, PHYSICAL/ACOUSTIC/ELECTRICAL SIMULATION ENGINES, DIGITAL SIGNAL
+PROCESSORS, GEOMETRY ALGORITHMS, G-CODE GENERATORS, CAM TOOLPATH CALCULATORS,
+AND MACHINE CONTROLLERS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, TITLE, OR
+NON-INFRINGEMENT.
+
+IN NO EVENT SHALL THE AUTHORS, COPYRIGHT HOLDERS, OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL
+DAMAGES OR LOSSES OF ANY KIND (INCLUDING, BUT NOT LIMITED TO:
+- HEARING LOSS, TINNITUS, OR LOUDSPEAKER / AMPLIFIER / HEADPHONE DAMAGE CAUSED
+  BY HIGH SOUND PRESSURE LEVELS, SELF-OSCILLATING RESONANCES, OR TRANSIENT PEAKS;
+- CNC MACHINE DAMAGE, SPINDLE CRASHES, TOOL BREAKAGE, OR STEPPER MOTOR FAILURE;
+- LASER HEAD DAMAGE, OPTICAL DAMAGE, MATERIAL FIRE, BURNING, OR FUME EXPOSURE;
+- ELECTRICAL COMPONENT DESTRUCTION, SHORT CIRCUITS, THERMAL OVERLOAD, OR FIRE;
+- LOSS OF USE, LOSS OF DATA, LOSS OF WORKPIECES, LOSS OF PROFITS, OR BUSINESS
+  INTERRUPTION;
+- BODILY INJURY, EYE DAMAGE, OR PERSONAL HARM RESULTING FROM OPERATION OF AUDIO
+  EQUIPMENT, CNC ROUTERS, LASER CUTTERS, 3D PRINTERS, MACHINE TOOLS, OR
+  HIGH-VOLTAGE CIRCUITS)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
+THE USE OF THIS SOFTWARE OR ITS GENERATED AUDIO SIGNALS, PRESETS, TOOLPATHS,
+G-CODE, ELECTRONIC NETLISTS, OR TELEMETRY CONTROLS, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+USER & OPERATOR RESPONSIBILITY:
+Physical-modeling synthesizers solve nonlinear differential equations, coupled
+waveguides, and high-Q modal resonators that can produce high-amplitude acoustic
+transients when driven with extreme parameters. Always monitor at safe listening
+levels and place a protective limiter on master studio outputs. When operating
+physical machinery or electronic circuits alongside PhysBox tools, the operator
+assumes full and sole responsibility for verifying safe operating limits.
+
+================================================================================
+5. VST3 / GPLv3 COMPATIBILITY & DUAL-LICENSE EXCEPTION
+================================================================================
+The PhysBox VST standalone application (`mesh_acoustic_vst` / `.exe`), the CLAP
+plugin (`mesh_acoustic_vst.clap`), the physical-modeling DSP engine (`src/dsp/`),
+the `egui` editor (`src/editor/`), and all `.meshvst` factory presets are built
+exclusively from permissive, non-copyleft dependencies (`nih_plug` under ISC;
+`clap-sys`, `eframe`, `egui`, `cpal`, `midir`, `serde`, and `image` under MIT /
+Apache-2.0) and are governed by the PhysBox Permissive Public License (PPPL-1.0)
+above. Building with `--no-default-features` (for CLAP-only or `--features
+standalone`) produces binaries with zero GPL code.
+
+When compiled with the `vst3` Cargo feature (enabled by default for convenience),
+`nih_plug` links `vst3-sys` (`RustAudio/vst3-sys`), which is licensed under the
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). To ensure full,
+unrestricted compatibility with the GNU General Public License and zero conflict
+with Section 3(b) above:
+
+  * Dual-License Grant for VST3 Builds: The source code of this repository, and
+    any `.vst3` plugin binary compiled with the `vst3` feature enabled, are
+    dual-licensed under `PPPL-1.0 OR GPL-3.0-or-later`, at the recipient's
+    option.
+  * When exercising the `GPL-3.0-or-later` option (see `LICENSE-GPL3`), all
+    rights granted by the GNU General Public License v3.0 (or, at your option,
+    any later version) apply without the additional restrictions of Section 3(b)
+    above, while trademark notice preservation under GPLv3 Section 7(e) remains
+    in effect for the PhysBox / Mesh names and marks.
+  * Regardless of which build or license option you use, musical compositions,
+    audio recordings, stems, and `.meshvst` presets created by running the
+    Software are user data/outputs and are NOT derivative works of the Software;
+    they remain 100% yours for unrestricted commercial or non-commercial use.

@@ -1,0 +1,1383 @@
+//! VST3 / CLAP / Standalone Graphical User Interface (`nih_plug_egui`, `egui` 0.31)
+//! for the Mesh Acoustic Synthesizer v2.
+//!
+//! Features:
+//! 1. **Mesh 3D Simulation Viewport Card**: Pure-Rust `image` PNG base64 decoder cached by
+//!    `(preset_revision, content_hash)` so decoding and GPU upload happen ONLY on preset load.
+//!    Preserves aspect ratio, shows `3D Vibro-IR (4096 taps)` pills when present, and falls back
+//!    to procedural CAD schematics (including 4/4 figure-8 cello lutherie) if a preset omits a PNG.
+//! 2. **Pure-`egui` Preset Loader & Factory Bank**: 8-preset v2 factory bank + Prev/Next +
+//!    non-blocking `.meshvst` / `.json` file browser modal + full-window drag-and-drop (zero GTK/C deps).
+//! 3. **Acoustic Transfer & 3D Body IR Plot**:
+//!    - Wind Bore: 1D TMM `|Z_in(f)|` & `H_1..H_10` (up to `H_1..H_28` for sub-resonant flap valves).
+//!    - Bowed String: 24 Helmholtz stick-slip harmonics + coupled 3D Soundbox response curve
+//!      (`f_H`, `f_top`, `f_BH` Belgian bridge hill, dipole cancellation valley).
+//!    - Modal / Plucked String: Logarithmic Rayleigh-Ritz / Fletcher mode spectrum.
+//!    - Toggleable `Spectrum` | `3D Body IR` mini-tab plotting the 85.3 ms 3D FDTD impulse response!
+//! 4. **Context-Aware Studio Macro Knobs & QWERTY Piano**: 8 `ParamSetter`-synced controls whose
+//!    labels adapt to `WindBore`, `BowedString`, or `ModalPercussion`/`PluckedString`, plus a
+//!    29-key clickable & two-octave computer-QWERTY (`Z..M ,` / `Q..I`) audition keyboard.
+
+pub mod acoustics_plot;
+pub mod browser;
+pub mod image_cache;
+pub mod keyboard;
+pub mod knobs;
+pub mod theme;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nih_plug::prelude::{Editor, ParamSetter};
+use nih_plug_egui::egui::{self, Color32, ComboBox, FontFamily, FontId, RichText, Ui, Vec2};
+use nih_plug_egui::resizable_window::ResizableWindow;
+use nih_plug_egui::{create_egui_editor, EguiState};
+
+use crate::params::{MeshPluginParams, SharedPluginState};
+use crate::preset::{
+    factory_presets, BoreShape, InstrumentKind, MeshAcousticPreset, ModalRegime, StringMaterialId,
+    WindExciter,
+};
+
+use self::acoustics_plot::{
+    compute_bowed_string_preview, compute_wind_harmonic_spectrum, decimate_body_ir_waveform,
+    show_acoustics_plot_card, AcousticsPlotData, AcousticsPlotState, DecimatedBodyIr,
+    BODY_IR_PLOT_BINS, BOWED_HARMONIC_COUNT, MAX_WIND_PLOT_HARMONICS, SOUNDBOX_CURVE_POINTS,
+};
+use self::browser::{
+    draw_stereo_vu_meter, handle_drag_and_drop, LoadedPresetPayload, PresetFileBrowser,
+};
+use self::image_cache::{
+    show_simulation_viewport_card, SchematicKind, SimulationTextureCache, ViewportTelemetry,
+};
+use self::keyboard::{
+    midi_note_name, show_midi_and_keyboard_strip, AuditionEvent as UiAuditionEvent,
+    MidiTelemetrySnapshot, MiniKeyboardState,
+};
+use self::knobs::{MacroKnob, MacroKnobLabels, MacroUiMode};
+use self::theme::{
+    apply_studio_theme, header_bar_frame, studio_card, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD,
+    ACCENT_ROSE, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+pub const DEFAULT_EDITOR_WIDTH: u32 = 1040;
+pub const DEFAULT_EDITOR_HEIGHT: u32 = 690;
+
+pub fn default_state() -> Arc<EguiState> {
+    EguiState::from_size(DEFAULT_EDITOR_WIDTH, DEFAULT_EDITOR_HEIGHT)
+}
+
+fn short_string_material_label(mat: StringMaterialId) -> &'static str {
+    match mat {
+        StringMaterialId::Gut => "Gut",
+        StringMaterialId::Steel => "Steel",
+        StringMaterialId::Bronze => "Bronze",
+        StringMaterialId::Nylon => "Nylon",
+    }
+}
+
+pub fn macro_ui_mode_for_kind(kind: InstrumentKind) -> MacroUiMode {
+    match kind {
+        InstrumentKind::WindBore => MacroUiMode::WindBore,
+        InstrumentKind::BowedString => MacroUiMode::BowedString,
+        InstrumentKind::ModalPercussion | InstrumentKind::PluckedString => {
+            MacroUiMode::ModalOrPluck
+        }
+    }
+}
+
+/// Cached UI-side derived telemetry, pre-decimated 3D Body IR envelope, & plot arrays for the
+/// currently loaded preset, recomputed ONLY when `(preset_revision, content_hash)` changes
+/// (zero per-frame heap churn).
+#[derive(Debug, Clone)]
+pub struct CachedPresetUiModel {
+    pub revision: u64,
+    pub content_hash: u64,
+    pub instrument_kind: InstrumentKind,
+    pub macro_mode: MacroUiMode,
+    pub preset_id: String,
+    pub preset_name: String,
+    pub category: String,
+    pub description: String,
+    pub badge_instrument: String,
+    pub badge_regime: String,
+    pub badge_pitch: String,
+    pub badge_geometry: String,
+    pub badge_body_ir: Option<String>,
+    pub decimated_body_ir: Option<DecimatedBodyIr>,
+
+    // Wind cached plot & schematic fields
+    pub is_wind: bool,
+    pub is_autonomous_flap: bool,
+    pub wind_profile_radii: Vec<f32>,
+    pub wind_mouth_r: f32,
+    pub wind_bell_r: f32,
+    pub wind_is_flared: bool,
+    pub wind_tonehole_fracs: Vec<f32>,
+    pub wind_grid_mag: Vec<f32>,
+    pub wind_grid_f_min: f32,
+    pub wind_grid_f_step: f32,
+    pub wind_modes_hz: Vec<f32>,
+    pub wind_mode_peaks: Vec<f32>,
+    pub wind_harmonics: [f32; MAX_WIND_PLOT_HARMONICS],
+    pub wind_harmonic_count: usize,
+    pub wind_bell_cutoff_hz: f32,
+
+    // BowedString cached plot & schematic fields
+    pub is_bowed: bool,
+    pub bowed_beta: f32,
+    pub bowed_regime_label: &'static str,
+    pub bowed_string_harmonics: [f32; BOWED_HARMONIC_COUNT],
+    pub bowed_radiated_harmonics: [f32; BOWED_HARMONIC_COUNT],
+    pub bowed_soundbox_curve: [f32; SOUNDBOX_CURVE_POINTS],
+    pub bridge_hill_hz: Option<f32>,
+    pub dipole_cancel_hz: Option<f32>,
+    pub dipole_cancel_db: f32,
+
+    // Modal / PluckedString cached plot & schematic fields
+    pub is_string: bool,
+    pub modal_is_arched: bool,
+    pub modal_is_plate: bool,
+    pub modal_modes: Vec<(f32, f32, f32)>,
+    pub fundamental_hz: f32,
+    pub helmholtz_hz: Option<f32>,
+    pub top_plate_hz: Option<f32>,
+    pub quality_q: f32,
+    pub inharmonicity_b: f32,
+}
+
+impl CachedPresetUiModel {
+    pub fn from_preset(revision: u64, preset: &MeshAcousticPreset) -> Self {
+        let f0 = preset.summary_pitch_hz();
+        let pitch_note = hz_to_nearest_note_label(f0);
+        let badge_pitch = format!("{f0:.1} Hz ({pitch_note})");
+        let badge_instrument = preset.instrument_kind.label().to_string();
+        let macro_mode = macro_ui_mode_for_kind(preset.instrument_kind);
+
+        // Pre-decode & decimate 3D Vibro-Acoustic `body_ir` ONCE per preset load
+        let (decimated_body_ir, badge_body_ir) = if let Some(ir_payload) = preset.effective_body_ir()
+        {
+            match ir_payload.decode_samples() {
+                Ok(samples) if !samples.is_empty() => {
+                    let taps = samples.len();
+                    let dec = decimate_body_ir_waveform(
+                        &samples,
+                        ir_payload.sample_rate,
+                        ir_payload.radiation_gain,
+                        BODY_IR_PLOT_BINS,
+                    );
+                    (dec, Some(format!("3D Vibro-IR ({taps} taps)")))
+                }
+                _ => {
+                    let taps = ir_payload.tap_count_hint();
+                    let badge = (taps > 0).then(|| format!("3D Vibro-IR ({taps} taps)"));
+                    (None, badge)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        match preset.instrument_kind {
+            InstrumentKind::WindBore => {
+                let w = preset.wind.as_ref();
+                let exciter = w.map(|x| x.exciter).unwrap_or(WindExciter::Reed);
+                let shape = w.map(|x| x.bore_shape).unwrap_or(BoreShape::Cylindrical);
+                let length_cm = w.map(|x| x.length_m * 100.0).unwrap_or(66.0);
+                let bell_cut = w.map(|x| x.bell_cutoff_hz).unwrap_or(1450.0);
+                let mute = w.map(|x| x.mute_factor).unwrap_or(0.0);
+                let breach = w.map(|x| x.breach_factor).unwrap_or(0.0);
+                let first_bore_mode = w.and_then(|x| x.resonant_modes_hz.first().copied());
+                let emb_hz = w.map(|x| x.default_embouchure_hz).unwrap_or(f0);
+
+                let (grid_mag, grid_f_min, grid_f_step) = w
+                    .and_then(|x| x.impedance_grid.as_ref())
+                    .map(|g| (g.mag_norm.clone(), g.f_min, g.f_step))
+                    .unwrap_or_else(|| (Vec::new(), 50.0, 5.0));
+
+                let grid_opt = if grid_mag.is_empty() {
+                    None
+                } else {
+                    Some((grid_mag.as_slice(), grid_f_min, grid_f_step))
+                };
+
+                let (harmonics, harm_count, is_flap) = compute_wind_harmonic_spectrum(
+                    grid_opt,
+                    f0,
+                    first_bore_mode,
+                    emb_hz,
+                    bell_cut,
+                    shape == BoreShape::Cylindrical && exciter == WindExciter::Reed,
+                    exciter == WindExciter::FluteJet,
+                    exciter == WindExciter::BrassLip,
+                    mute,
+                    breach,
+                );
+
+                let badge_regime = if is_flap {
+                    format!("{} · Autonomous Flap", shape.label())
+                } else {
+                    format!("{} · {}", shape.label(), exciter.label())
+                };
+                let badge_geometry = if is_flap {
+                    format!(
+                        "L={length_cm:.1}cm · f_lip={emb_hz:.0}Hz · H1..{harm_count}"
+                    )
+                } else {
+                    format!("L={length_cm:.1}cm · f_c={bell_cut:.0}Hz")
+                };
+
+                Self {
+                    revision,
+                    content_hash: preset.content_hash(),
+                    instrument_kind: preset.instrument_kind,
+                    macro_mode,
+                    preset_id: preset.id.clone(),
+                    preset_name: preset.name.clone(),
+                    category: preset.category.clone(),
+                    description: preset.description.clone(),
+                    badge_instrument,
+                    badge_regime,
+                    badge_pitch,
+                    badge_geometry,
+                    badge_body_ir,
+                    decimated_body_ir,
+                    is_wind: true,
+                    is_autonomous_flap: is_flap,
+                    wind_profile_radii: w.map(|x| x.profile_radii_m.clone()).unwrap_or_default(),
+                    wind_mouth_r: w.map(|x| x.mouth_radius_m).unwrap_or(0.007),
+                    wind_bell_r: w.map(|x| x.bell_radius_m).unwrap_or(0.030),
+                    wind_is_flared: shape == BoreShape::FlaredHorn,
+                    wind_tonehole_fracs: w
+                        .map(|x| x.toneholes.iter().map(|t| t.axial_fraction).collect())
+                        .unwrap_or_default(),
+                    wind_grid_mag: grid_mag,
+                    wind_grid_f_min: grid_f_min,
+                    wind_grid_f_step: grid_f_step,
+                    wind_modes_hz: w.map(|x| x.resonant_modes_hz.clone()).unwrap_or_default(),
+                    wind_mode_peaks: w
+                        .map(|x| x.mode_impedance_peaks.clone())
+                        .unwrap_or_default(),
+                    wind_harmonics: harmonics,
+                    wind_harmonic_count: harm_count,
+                    wind_bell_cutoff_hz: bell_cut,
+                    is_bowed: false,
+                    bowed_beta: 0.0,
+                    bowed_regime_label: "Helmholtz",
+                    bowed_string_harmonics: [0.0; BOWED_HARMONIC_COUNT],
+                    bowed_radiated_harmonics: [0.0; BOWED_HARMONIC_COUNT],
+                    bowed_soundbox_curve: [0.0; SOUNDBOX_CURVE_POINTS],
+                    bridge_hill_hz: None,
+                    dipole_cancel_hz: None,
+                    dipole_cancel_db: 0.0,
+                    is_string: false,
+                    modal_is_arched: false,
+                    modal_is_plate: false,
+                    modal_modes: Vec::new(),
+                    fundamental_hz: f0,
+                    helmholtz_hz: None,
+                    top_plate_hz: None,
+                    quality_q: 0.0,
+                    inharmonicity_b: 0.0,
+                }
+            }
+            InstrumentKind::BowedString => {
+                let b = preset.bowed.as_ref();
+                let mat = b.map(|x| x.material).unwrap_or(StringMaterialId::Gut);
+                let len_m = b.map(|x| x.length_m).unwrap_or(0.64);
+                let open_f0 = b.map(|x| x.open_fundamental_hz).unwrap_or(f0);
+                let z0 = b.map(|x| x.wave_impedance_z0).unwrap_or(0.37);
+                let bright = b.map(|x| x.brightness).unwrap_or(0.54);
+                let v_bow = b.map(|x| x.default_bow_velocity_mps).unwrap_or(0.315);
+                let force_n = b.map(|x| x.default_bow_force_n).unwrap_or(0.95);
+                let bow_beta = b.map(|x| x.bow_beta).unwrap_or(0.094);
+                let ribbon_m = b.map(|x| x.bow_ribbon_width_m).unwrap_or(0.009);
+
+                let sb = b.and_then(|x| x.soundbox.as_ref());
+                let helmholtz_hz = sb.and_then(|s| s.helmholtz_hz);
+                let helmholtz_q = sb.map(|s| s.helmholtz_q).unwrap_or(9.5);
+                let top_plate_hz = sb.map(|s| s.top_plate_hz);
+                let body_mode_hz = sb.map(|s| s.body_mode_hz).unwrap_or(320.0);
+                let bridge_hill_hz = sb.map(|s| s.bridge_hill_hz).filter(|&f| f > 100.0);
+                let bridge_hill_gain_db = sb.map(|s| s.bridge_hill_gain_db).unwrap_or(0.0);
+                let dipole_cancel_hz = sb.map(|s| s.dipole_cancel_hz).filter(|&f| f > 80.0);
+                let dipole_cancel_db = sb.map(|s| s.dipole_cancel_db).unwrap_or(0.0);
+                let radiation_gain = sb.map(|s| s.radiation_gain).unwrap_or(1.0);
+
+                let preview = compute_bowed_string_preview(
+                    open_f0,
+                    len_m,
+                    z0,
+                    bright,
+                    v_bow,
+                    force_n,
+                    bow_beta,
+                    ribbon_m,
+                    sb.is_some(),
+                    helmholtz_hz,
+                    helmholtz_q,
+                    top_plate_hz.unwrap_or(190.0),
+                    body_mode_hz,
+                    bridge_hill_hz.unwrap_or(2150.0),
+                    bridge_hill_gain_db,
+                    dipole_cancel_hz.unwrap_or(760.0),
+                    dipole_cancel_db,
+                    radiation_gain,
+                );
+
+                let regime_label = b
+                    .map(|x| x.schelleng_wedge().2)
+                    .unwrap_or(preview.regime_label);
+                let open_note = hz_to_nearest_note_label(open_f0);
+                let bowed_pitch_badge = format!("{open_f0:.1} Hz ({open_note})");
+                let bowed_regime_badge =
+                    format!("{} · {}", short_string_material_label(mat), regime_label);
+                let bowed_geom_badge = match (helmholtz_hz, bridge_hill_hz) {
+                    (Some(fh), Some(fbh)) => {
+                        format!("f_H={fh:.0}Hz · f_BH={fbh:.0}Hz · β={bow_beta:.3}")
+                    }
+                    (Some(fh), None) => {
+                        format!("f_H={fh:.0}Hz · L={:.0}cm · β={bow_beta:.3}", len_m * 100.0)
+                    }
+                    (None, Some(fbh)) => {
+                        format!(
+                            "f_BH={fbh:.0}Hz · L={:.0}cm · β={bow_beta:.3}",
+                            len_m * 100.0
+                        )
+                    }
+                    (None, None) => {
+                        format!("L={:.0}cm · Z0={z0:.2} · β={bow_beta:.3}", len_m * 100.0)
+                    }
+                };
+
+                Self {
+                    revision,
+                    content_hash: preset.content_hash(),
+                    instrument_kind: preset.instrument_kind,
+                    macro_mode,
+                    preset_id: preset.id.clone(),
+                    preset_name: preset.name.clone(),
+                    category: preset.category.clone(),
+                    description: preset.description.clone(),
+                    badge_instrument,
+                    badge_regime: bowed_regime_badge,
+                    badge_pitch: bowed_pitch_badge,
+                    badge_geometry: bowed_geom_badge,
+                    badge_body_ir,
+                    decimated_body_ir,
+                    is_wind: false,
+                    is_autonomous_flap: false,
+                    wind_profile_radii: Vec::new(),
+                    wind_mouth_r: 0.0,
+                    wind_bell_r: 0.0,
+                    wind_is_flared: false,
+                    wind_tonehole_fracs: Vec::new(),
+                    wind_grid_mag: Vec::new(),
+                    wind_grid_f_min: 50.0,
+                    wind_grid_f_step: 5.0,
+                    wind_modes_hz: Vec::new(),
+                    wind_mode_peaks: Vec::new(),
+                    wind_harmonics: [0.0; MAX_WIND_PLOT_HARMONICS],
+                    wind_harmonic_count: 10,
+                    wind_bell_cutoff_hz: 0.0,
+                    is_bowed: true,
+                    bowed_beta: bow_beta,
+                    bowed_regime_label: regime_label,
+                    bowed_string_harmonics: preview.string_harmonics,
+                    bowed_radiated_harmonics: preview.radiated_harmonics,
+                    bowed_soundbox_curve: preview.soundbox_curve_norm,
+                    bridge_hill_hz,
+                    dipole_cancel_hz,
+                    dipole_cancel_db,
+                    is_string: false,
+                    modal_is_arched: false,
+                    modal_is_plate: false,
+                    modal_modes: Vec::new(),
+                    fundamental_hz: open_f0,
+                    helmholtz_hz,
+                    top_plate_hz,
+                    quality_q: 0.0,
+                    inharmonicity_b: 0.0,
+                }
+            }
+            InstrumentKind::ModalPercussion | InstrumentKind::PluckedString => {
+                let is_string = preset.instrument_kind == InstrumentKind::PluckedString;
+                let m = preset.modal.as_ref();
+                let s = preset.string.as_ref();
+
+                let regime_str = if let Some(str_spec) = s {
+                    str_spec.material.label().to_string()
+                } else if let Some(mod_spec) = m {
+                    format!("{} · {}", mod_spec.regime.label(), mod_spec.material.label)
+                } else {
+                    "Modal Resonator".to_string()
+                };
+
+                let sb = s
+                    .and_then(|x| x.soundbox.as_ref())
+                    .or_else(|| m.and_then(|x| x.soundbox.as_ref()));
+                let helmholtz_hz = sb.and_then(|b| b.helmholtz_hz);
+                let top_plate_hz = sb.map(|b| b.top_plate_hz);
+                let bridge_hill_hz = sb.map(|b| b.bridge_hill_hz).filter(|&f| f > 100.0);
+                let dipole_cancel_hz = sb.map(|b| b.dipole_cancel_hz).filter(|&f| f > 80.0);
+                let dipole_cancel_db = sb.map(|b| b.dipole_cancel_db).unwrap_or(0.0);
+
+                let quality_q = m.map(|x| x.material.quality_q).unwrap_or(950.0);
+                let inharmonicity_b = s
+                    .map(|x| x.inharmonicity_b)
+                    .or_else(|| m.map(|x| x.inharmonicity_b))
+                    .unwrap_or(0.0);
+
+                let badge_geometry = if let Some(str_spec) = s {
+                    let span_cm = str_spec.length_m * 100.0;
+                    if let Some(fh) = helmholtz_hz {
+                        format!(
+                            "L={span_cm:.1}cm · T={:.0}N · f_H={fh:.0}Hz",
+                            str_spec.tension_n
+                        )
+                    } else {
+                        format!("L={span_cm:.1}cm · T={:.0}N", str_spec.tension_n)
+                    }
+                } else if let Some(mod_spec) = m {
+                    if let Some(fh) = helmholtz_hz {
+                        format!(
+                            "Q={:.0} · f_H={fh:.0}Hz",
+                            mod_spec.material.quality_q
+                        )
+                    } else {
+                        format!(
+                            "Q={:.0} · τ_c={:.2}ms",
+                            mod_spec.material.quality_q,
+                            mod_spec.contact_duration_sec * 1000.0
+                        )
+                    }
+                } else {
+                    format!("Q={quality_q:.0}")
+                };
+
+                let modal_modes: Vec<(f32, f32, f32)> = if let Some(mod_spec) = m {
+                    mod_spec
+                        .modes
+                        .iter()
+                        .map(|v| (v.freq_hz, v.gain, v.decay_sec))
+                        .collect()
+                } else if let Some(str_spec) = s {
+                    let b = str_spec.inharmonicity_b.max(0.0);
+                    let ppos = str_spec.pluck_pos.clamp(0.05, 0.5);
+                    (1..=12)
+                        .filter_map(|n| {
+                            let nf = n as f32;
+                            let fn_hz = nf * f0 * (1.0 + b * nf * nf).sqrt();
+                            let comb = (nf * std::f32::consts::PI * ppos).sin().abs();
+                            (comb >= 0.04 && fn_hz < 16000.0).then_some((
+                                fn_hz,
+                                (comb / nf.powf(1.3)).min(1.0),
+                                (1.8 / nf).clamp(0.06, 3.5),
+                            ))
+                        })
+                        .collect()
+                } else {
+                    vec![(f0, 1.0, 0.8)]
+                };
+
+                Self {
+                    revision,
+                    content_hash: preset.content_hash(),
+                    instrument_kind: preset.instrument_kind,
+                    macro_mode,
+                    preset_id: preset.id.clone(),
+                    preset_name: preset.name.clone(),
+                    category: preset.category.clone(),
+                    description: preset.description.clone(),
+                    badge_instrument,
+                    badge_regime: regime_str,
+                    badge_pitch,
+                    badge_geometry,
+                    badge_body_ir,
+                    decimated_body_ir,
+                    is_wind: false,
+                    is_autonomous_flap: false,
+                    wind_profile_radii: Vec::new(),
+                    wind_mouth_r: 0.0,
+                    wind_bell_r: 0.0,
+                    wind_is_flared: false,
+                    wind_tonehole_fracs: Vec::new(),
+                    wind_grid_mag: Vec::new(),
+                    wind_grid_f_min: 50.0,
+                    wind_grid_f_step: 5.0,
+                    wind_modes_hz: Vec::new(),
+                    wind_mode_peaks: Vec::new(),
+                    wind_harmonics: [0.0; MAX_WIND_PLOT_HARMONICS],
+                    wind_harmonic_count: 10,
+                    wind_bell_cutoff_hz: 0.0,
+                    is_bowed: false,
+                    bowed_beta: 0.0,
+                    bowed_regime_label: "Helmholtz",
+                    bowed_string_harmonics: [0.0; BOWED_HARMONIC_COUNT],
+                    bowed_radiated_harmonics: [0.0; BOWED_HARMONIC_COUNT],
+                    bowed_soundbox_curve: [0.0; SOUNDBOX_CURVE_POINTS],
+                    bridge_hill_hz,
+                    dipole_cancel_hz,
+                    dipole_cancel_db,
+                    is_string,
+                    modal_is_arched: m.is_some_and(|x| x.regime == ModalRegime::ArchedBar),
+                    modal_is_plate: m.is_some_and(|x| x.regime == ModalRegime::Plate),
+                    modal_modes,
+                    fundamental_hz: f0,
+                    helmholtz_hz,
+                    top_plate_hz,
+                    quality_q,
+                    inharmonicity_b,
+                }
+            }
+        }
+    }
+}
+
+fn hz_to_nearest_note_label(hz: f32) -> String {
+    if !hz.is_finite() || hz <= 15.0 {
+        return "--".to_string();
+    }
+    let midi_f = 69.0 + 12.0 * (hz / 440.0).log2();
+    let midi = midi_f.round().clamp(0.0, 127.0) as u8;
+    midi_note_name(midi)
+}
+
+/// Host-specific extra UI (e.g. the standalone audio / MIDI device selector bar) drawn directly
+/// beneath the studio header. `None` inside VST3 / CLAP where the DAW owns audio & MIDI routing.
+pub trait HostBar {
+    fn draw(&mut self, ui: &mut Ui);
+}
+
+pub struct EditorGuiState {
+    params: Arc<MeshPluginParams>,
+    shared: Arc<SharedPluginState>,
+    texture_cache: SimulationTextureCache,
+    cached_ui: Option<CachedPresetUiModel>,
+    file_browser: PresetFileBrowser,
+    plot_state: AcousticsPlotState,
+    keyboard: MiniKeyboardState,
+}
+
+impl EditorGuiState {
+    pub fn new(params: Arc<MeshPluginParams>, shared: Arc<SharedPluginState>) -> Self {
+        Self {
+            params,
+            shared,
+            texture_cache: SimulationTextureCache::new(),
+            cached_ui: None,
+            file_browser: PresetFileBrowser::new(),
+            plot_state: AcousticsPlotState::default(),
+            keyboard: MiniKeyboardState::default(),
+        }
+    }
+
+    fn apply_loaded_payload(&mut self, res: Result<LoadedPresetPayload, String>) {
+        match res {
+            Ok(payload) => {
+                let _ = self
+                    .shared
+                    .load_preset_from_json(&payload.raw_json, Some(payload.source_label));
+            }
+            Err(err) => {
+                self.shared.set_error(Some(err));
+            }
+        }
+    }
+
+    /// Draws the whole studio UI into `ui`. Shared verbatim by the `nih_plug_egui` VST3/CLAP editor and
+    /// the native `eframe` standalone window. Layout is strictly proportional to the available space:
+    /// header pinned on top, Live MIDI + keyboard strip pinned to the bottom, and a two-column body in
+    /// the middle that scrolls vertically (instead of clipping) if the window is made very short.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        setter: &ParamSetter<'_>,
+        host_bar: Option<&mut dyn HostBar>,
+    ) {
+            // 1. Check drag-and-drop `.meshvst` / `.json` anywhere on window
+            if let Some(drop_res) = handle_drag_and_drop(ctx) {
+                self.apply_loaded_payload(drop_res);
+            }
+
+            // 2. Show pure-egui file browser modal if open
+            if let Some(pick_res) = self.file_browser.show(ctx) {
+                self.apply_loaded_payload(pick_res);
+            }
+
+            // 3. Synchronize cached UI preset model ONLY when revision changes
+            let rev = self.shared.revision();
+            let current_preset = self.shared.preset();
+            let needs_rebuild = self
+                .cached_ui
+                .as_ref()
+                .map(|c| c.revision != rev || c.content_hash != current_preset.content_hash())
+                .unwrap_or(true);
+            if needs_rebuild {
+                self.cached_ui = Some(CachedPresetUiModel::from_preset(rev, &current_preset));
+            }
+
+            // Snapshot lock-free audio/MIDI telemetry
+            let (notes_lo, notes_hi) = self.shared.active_notes_mask();
+            let (peak_l, peak_r) = self.shared.peak_levels();
+            let midi_snap = MidiTelemetrySnapshot {
+                active_notes_lo: notes_lo,
+                active_notes_hi: notes_hi,
+                active_voices: self.shared.active_voice_count.load(Ordering::Relaxed),
+                max_voices: 16,
+                last_velocity: self.shared.last_velocity(),
+                breath_kpa: self.shared.breath_kpa(),
+                peak_l,
+                peak_r,
+            };
+
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+        let panel_frame = |top: i8, bottom: i8| {
+            egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top,
+                bottom,
+            })
+        };
+
+        egui::TopBottomPanel::top("mesh_header_panel")
+            .frame(panel_frame(10, 4))
+            .show_inside(ui, |ui| {
+                draw_top_header_bar(ui, self, &midi_snap);
+                if let Some(bar) = host_bar {
+                    bar.draw(ui);
+                }
+                if let Some(err_msg) = self.shared.last_error() {
+                    draw_error_banner(ui, &err_msg, &self.shared);
+                }
+            });
+
+        egui::TopBottomPanel::bottom("mesh_keyboard_panel")
+            .frame(panel_frame(4, 10))
+            .show_inside(ui, |ui| {
+                            // Bottom Strip: Live MIDI Telemetry, Computer QWERTY & Audition Mini-Keyboard
+                            let text_input_blocked =
+                                self.file_browser.is_open || ctx.wants_keyboard_input();
+                            let shared_for_kb = self.shared.clone();
+                            show_midi_and_keyboard_strip(
+                                ui,
+                                &mut self.keyboard,
+                                &midi_snap,
+                                text_input_blocked,
+                                |ev| match ev {
+                                    UiAuditionEvent::NoteOn { note, velocity } => {
+                                        shared_for_kb.audition_queue.push_note_on(note, velocity);
+                                    }
+                                    UiAuditionEvent::NoteOff { note } => {
+                                        shared_for_kb.audition_queue.push_note_off(note);
+                                    }
+                                    UiAuditionEvent::AllNotesOff => {
+                                        shared_for_kb.audition_queue.push_all_notes_off();
+                                    }
+                                },
+                            );
+            });
+
+        egui::CentralPanel::default()
+            .frame(panel_frame(4, 4))
+            .show_inside(ui, |ui| {
+                let middle_h = (ui.available_height() - 4.0).max(400.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let gap = 10.0_f32;
+                        let avail_w = ui.available_width();
+                        let left_w = ((avail_w - gap) * 0.48).max(200.0);
+                        let right_w = (avail_w - left_w - gap).max(200.0);
+                        ui.allocate_ui(Vec2::new(avail_w, middle_h), |ui| {
+                            ui.horizontal_top(|ui| {
+                                    // Left Column: Mesh 3D Simulation Viewport Card
+                                    ui.allocate_ui(Vec2::new(left_w, middle_h), |ui| {
+ ui.set_width(left_w);
+                                        if let Some(ref model) = self.cached_ui {
+                                            let schematic = if model.is_wind {
+                                                SchematicKind::WindBore {
+                                                    profile_radii_m: &model.wind_profile_radii,
+                                                    mouth_radius_m: model.wind_mouth_r,
+                                                    bell_radius_m: model.wind_bell_r,
+                                                    is_flared: model.wind_is_flared,
+                                                    tonehole_fractions: &model.wind_tonehole_fracs,
+                                                }
+                                            } else if model.is_bowed {
+                                                SchematicKind::BowedString {
+                                                    bow_beta: model.bowed_beta,
+                                                    helmholtz_hz: model.helmholtz_hz,
+                                                    bridge_hill_hz: model.bridge_hill_hz,
+                                                    regime_label: model.bowed_regime_label,
+                                                }
+                                            } else if model.is_string {
+                                                SchematicKind::PluckedString {
+                                                    has_soundbox: model.helmholtz_hz.is_some()
+                                                        || model.top_plate_hz.is_some(),
+                                                    inharmonicity_b: model.inharmonicity_b,
+                                                }
+                                            } else {
+                                                SchematicKind::ModalPercussion {
+                                                    is_arched: model.modal_is_arched,
+                                                    is_plate: model.modal_is_plate,
+                                                    mode_count: model.modal_modes.len(),
+                                                }
+                                            };
+
+                                            let tel = ViewportTelemetry {
+                                                preset_name: &model.preset_name,
+                                                category: &model.category,
+                                                description: &model.description,
+                                                schematic,
+                                                badge_instrument: &model.badge_instrument,
+                                                badge_regime: &model.badge_regime,
+                                                badge_pitch: &model.badge_pitch,
+                                                badge_geometry: &model.badge_geometry,
+                                                badge_body_ir: model.badge_body_ir.as_deref(),
+                                            };
+
+                                            show_simulation_viewport_card(
+                                                ui,
+                                                ctx,
+                                                &mut self.texture_cache,
+                                                rev,
+                                                current_preset.preview_png_base64.as_deref(),
+                                                &tel,
+                                                middle_h,
+                                            );
+                                        }
+                                    });
+
+                                    // Right Column: Acoustic Response Plot + 8 Context-Aware Studio Macro Knobs
+                                    ui.allocate_ui(Vec2::new(right_w, middle_h), |ui| {
+ ui.set_width(right_w);
+                                        ui.vertical(|ui| {
+                                            let knobs_card_h = 224.0;
+                                            let plot_card_h =
+                                                (middle_h - knobs_card_h - 8.0).max(155.0);
+
+                                            let macro_mode = self
+                                                .cached_ui
+                                                .as_ref()
+                                                .map(|m| m.macro_mode)
+                                                .unwrap_or(MacroUiMode::WindBore);
+
+                                            if let Some(ref model) = self.cached_ui {
+                                                let plot_data = if model.is_wind {
+                                                    let grid_opt = if model.wind_grid_mag.is_empty()
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some((
+                                                            model.wind_grid_mag.as_slice(),
+                                                            model.wind_grid_f_min,
+                                                            model.wind_grid_f_step,
+                                                        ))
+                                                    };
+                                                    let harm_len = model
+                                                        .wind_harmonic_count
+                                                        .clamp(1, MAX_WIND_PLOT_HARMONICS);
+                                                    AcousticsPlotData::Wind {
+                                                        impedance_grid: grid_opt,
+                                                        resonant_modes_hz: &model.wind_modes_hz,
+                                                        mode_peaks: &model.wind_mode_peaks,
+                                                        harmonic_weights: &model.wind_harmonics
+                                                            [..harm_len],
+                                                        bell_cutoff_hz: model.wind_bell_cutoff_hz,
+                                                        fundamental_hz: model.fundamental_hz,
+                                                        is_autonomous_flap: model
+                                                            .is_autonomous_flap,
+                                                    }
+                                                } else if model.is_bowed {
+                                                    AcousticsPlotData::BowedString {
+                                                        fundamental_hz: model.fundamental_hz,
+                                                        bow_beta: model.bowed_beta,
+                                                        regime_label: model.bowed_regime_label,
+                                                        string_harmonics: &model
+                                                            .bowed_string_harmonics,
+                                                        radiated_harmonics: &model
+                                                            .bowed_radiated_harmonics,
+                                                        soundbox_curve_norm: &model
+                                                            .bowed_soundbox_curve,
+                                                        helmholtz_hz: model.helmholtz_hz,
+                                                        top_plate_hz: model.top_plate_hz,
+                                                        bridge_hill_hz: model.bridge_hill_hz,
+                                                        dipole_cancel_hz: model.dipole_cancel_hz,
+                                                        dipole_cancel_db: model.dipole_cancel_db,
+                                                    }
+                                                } else {
+                                                    AcousticsPlotData::Modal {
+                                                        modes: &model.modal_modes,
+                                                        fundamental_hz: model.fundamental_hz,
+                                                        helmholtz_hz: model.helmholtz_hz,
+                                                        top_plate_hz: model.top_plate_hz,
+                                                        quality_q: model.quality_q,
+                                                        is_string: model.is_string,
+                                                    }
+                                                };
+
+                                                show_acoustics_plot_card(
+                                                    ui,
+                                                    &plot_data,
+                                                    model.decimated_body_ir.as_ref(),
+                                                    &mut self.plot_state,
+                                                    plot_card_h,
+                                                );
+                                            }
+
+                                            draw_macro_knobs_card(
+                                                ui,
+                                                &self.params,
+                                                setter,
+                                                macro_mode,
+                                            );
+                                        });
+                                    });
+                            });
+                        });
+                    });
+            });
+    }
+}
+
+pub fn create(
+    params: Arc<MeshPluginParams>,
+    shared: Arc<SharedPluginState>,
+) -> Option<Box<dyn Editor>> {
+    let egui_state = params.editor_state.clone();
+    let gui_state = EditorGuiState::new(params, shared);
+
+    create_egui_editor(
+        egui_state.clone(),
+        gui_state,
+        |ctx, _state| {
+            apply_studio_theme(ctx);
+        },
+        move |ctx, setter, state| {
+            // Smooth ~60 Hz UI refresh while editor window is open for live MIDI & VU meters
+            ctx.request_repaint_after(Duration::from_millis(16));
+            ResizableWindow::new("mesh_acoustic_vst_resizable")
+                .min_size(Vec2::new(760.0, 520.0))
+                .show(ctx, egui_state.as_ref(), |ui| {
+                    state.show(ui, ctx, setter, None);
+                });
+        },
+    )
+}
+
+
+fn draw_top_header_bar(
+    ui: &mut Ui,
+    state: &mut EditorGuiState,
+    midi_snap: &MidiTelemetrySnapshot,
+) {
+    header_bar_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // Brand emblem + title
+            let (logo_rect, _) =
+                ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
+            if ui.is_rect_visible(logo_rect) {
+                let p = ui.painter();
+                p.rect_filled(
+                    logo_rect,
+                    egui::CornerRadius::same(5),
+                    Color32::from_rgb(16, 48, 72),
+                );
+                p.circle_stroke(
+                    logo_rect.center(),
+                    6.5,
+                    egui::Stroke::new(1.8_f32, ACCENT_CYAN),
+                );
+                p.circle_filled(logo_rect.center(), 2.4, ACCENT_AMBER);
+            }
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("MESH ACOUSTIC")
+                        .font(FontId::new(13.0, FontFamily::Proportional))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("3D BORE · BOWED LUTHERIE · MODAL · VIBRO-IR")
+                        .font(FontId::new(8.5, FontFamily::Monospace))
+                        .color(ACCENT_CYAN),
+                );
+            });
+
+            ui.add_space(10.0);
+
+            // Factory Preset Selector (< Prev | ComboBox | Next >)
+            let factories = factory_presets();
+            let current_id = state
+                .cached_ui
+                .as_ref()
+                .map(|c| c.preset_id.as_str())
+                .unwrap_or("");
+            let current_name = state
+                .cached_ui
+                .as_ref()
+                .map(|c| c.preset_name.as_str())
+                .unwrap_or("Select Preset");
+
+            let current_factory_idx = factories.iter().position(|p| p.id == current_id);
+
+            if ui
+                .add(egui::Button::new("◀").min_size(Vec2::new(24.0, 24.0)))
+                .on_hover_text("Previous factory preset")
+                .clicked()
+                && !factories.is_empty()
+            {
+                let next_idx = match current_factory_idx {
+                    Some(0) | None => factories.len() - 1,
+                    Some(i) => i - 1,
+                };
+                state.shared.select_factory_preset(next_idx);
+            }
+
+            ComboBox::from_id_salt("mesh_factory_preset_combo")
+                .width((ui.available_width() * 0.24).clamp(130.0, 250.0))
+                .selected_text(
+                    RichText::new(current_name)
+                        .font(FontId::new(12.0, FontFamily::Proportional))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .show_ui(ui, |ui| {
+                    for (idx, preset) in factories.iter().enumerate() {
+                        let is_sel = current_factory_idx == Some(idx);
+                        let row_label = format!("{}  [{}]", preset.name, preset.category);
+                        if ui.selectable_label(is_sel, row_label).clicked() {
+                            state.shared.select_factory_preset(idx);
+                        }
+                    }
+                });
+
+            if ui
+                .add(egui::Button::new("▶").min_size(Vec2::new(24.0, 24.0)))
+                .on_hover_text("Next factory preset")
+                .clicked()
+                && !factories.is_empty()
+            {
+                let next_idx = match current_factory_idx {
+                    Some(i) => (i + 1) % factories.len(),
+                    None => 0,
+                };
+                state.shared.select_factory_preset(next_idx);
+            }
+
+            ui.add_space(4.0);
+
+            // Load external `.meshvst` / `.json` button
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Load .meshvst / .json...")
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(ACCENT_CYAN),
+                    )
+                    .min_size(Vec2::new(152.0, 24.0)),
+                )
+                .on_hover_text(
+                    "Browse for an exported Mesh simulation preset (.meshvst / .json), or drag & drop onto window",
+                )
+                .clicked()
+            {
+                state.file_browser.open();
+            }
+
+            // Right side: Source label + Stereo VU output meter
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_stereo_vu_meter(ui, midi_snap.peak_l, midi_snap.peak_r);
+                ui.add_space(6.0);
+                let src = state.shared.source_label();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(src)
+                            .font(FontId::new(9.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    });
+}
+
+fn draw_error_banner(ui: &mut Ui, err_msg: &str, shared: &SharedPluginState) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(68, 16, 26, 220))
+        .stroke(egui::Stroke::new(1.0_f32, ACCENT_ROSE))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Preset Load Error: {err_msg}"))
+                        .font(FontId::new(11.0, FontFamily::Proportional))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        shared.set_error(None);
+                    }
+                });
+            });
+        });
+}
+
+fn draw_macro_knobs_card(
+    ui: &mut Ui,
+    params: &MeshPluginParams,
+    setter: &ParamSetter<'_>,
+    macro_mode: MacroUiMode,
+) {
+    let labels = MacroKnobLabels::for_mode(macro_mode);
+    let mode_tag = match macro_mode {
+        MacroUiMode::WindBore => "WIND BORE",
+        MacroUiMode::BowedString => "BOWED LUTHERIE",
+        MacroUiMode::ModalOrPluck => "MODAL / PLUCK",
+    };
+
+    studio_card().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 3.2, ACCENT_AMBER);
+            ui.label(
+                RichText::new("PHYSICAL MACRO CONTROLS")
+                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .strong()
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(mode_tag)
+                        .font(FontId::new(9.5, FontFamily::Monospace))
+                        .color(ACCENT_AMBER),
+                );
+            });
+        });
+        ui.add_space(4.0);
+
+        let cols = 4usize;
+        let spacing_x = ((ui.available_width() - (cols as f32 * 82.0)) / 3.0).max(4.0);
+
+        // Row 1: Gain, Breath/BowForce/StrikeDrive, Embouchure/BowPos/HitPos, Bell/HighSheen/MaterialQ
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing_x;
+            ui.add(
+                MacroKnob::new(
+                    &params.master_gain,
+                    setter,
+                    labels.master_gain,
+                    ACCENT_EMERALD,
+                )
+                .with_hint(labels.hint_master_gain)
+.with_norm_override(params.host_norm(&params.master_gain)),
+            );
+            ui.add(
+                MacroKnob::new(
+                    &params.breath_drive,
+                    setter,
+                    labels.breath_drive,
+                    ACCENT_AMBER,
+                )
+                .with_hint(labels.hint_breath_drive)
+.with_norm_override(params.host_norm(&params.breath_drive)),
+            );
+            ui.add(
+                MacroKnob::new(
+                    &params.embouchure_brightness,
+                    setter,
+                    labels.embouchure_brightness,
+                    ACCENT_CYAN,
+                )
+                .with_hint(labels.hint_embouchure_brightness)
+.with_norm_override(params.host_norm(&params.embouchure_brightness)),
+            );
+            ui.add(
+                MacroKnob::new(
+                    &params.bell_damping,
+                    setter,
+                    labels.bell_damping,
+                    ACCENT_VIOLET,
+                )
+                .with_hint(labels.hint_bell_damping)
+.with_norm_override(params.host_norm(&params.bell_damping)),
+            );
+        });
+
+        ui.add_space(2.0);
+
+        // Row 2: Vibrato, Room Reverb, Attack/BowAttack, Release/RingDecay/DampRel
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing_x;
+            ui.add(
+                MacroKnob::new(
+                    &params.vibrato_depth,
+                    setter,
+                    labels.vibrato_depth,
+                    ACCENT_CYAN,
+                )
+                .with_hint(labels.hint_vibrato_depth)
+.with_norm_override(params.host_norm(&params.vibrato_depth)),
+            );
+            ui.add(
+                MacroKnob::new(
+                    &params.reverb_mix,
+                    setter,
+                    labels.reverb_mix,
+                    ACCENT_VIOLET,
+                )
+                .with_hint(labels.hint_reverb_mix)
+.with_norm_override(params.host_norm(&params.reverb_mix)),
+            );
+            ui.add(
+                MacroKnob::new(&params.attack_ms, setter, labels.attack_ms, ACCENT_AMBER)
+                    .with_hint(labels.hint_attack_ms)
+.with_norm_override(params.host_norm(&params.attack_ms)),
+            );
+            ui.add(
+                MacroKnob::new(
+                    &params.release_ms,
+                    setter,
+                    labels.release_ms,
+                    ACCENT_EMERALD,
+                )
+                .with_hint(labels.hint_release_ms)
+.with_norm_override(params.host_norm(&params.release_ms)),
+            );
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::{BodyIrPayload, BowedStringPreset, SoundboxPreset};
+
+    #[test]
+    fn decodes_all_factory_preset_simulation_pngs_and_caches_by_revision() {
+        let presets = factory_presets();
+        assert!(
+            presets.len() >= 8,
+            "Expected >= 8 v2 built-in factory presets, found {}",
+            presets.len()
+        );
+
+        let mut tex_cache = SimulationTextureCache::new();
+        for (idx, preset) in presets.iter().enumerate() {
+            let rev = (idx as u64) + 1;
+            assert!(
+                preset.preview_png_base64.is_some(),
+                "Factory preset '{}' must embed a simulation preview PNG",
+                preset.name
+            );
+            // Calling sync_preset multiple times with same revision must only decode once
+            tex_cache.sync_preset(rev, preset.preview_png_base64.as_deref());
+            tex_cache.sync_preset(rev, preset.preview_png_base64.as_deref());
+            tex_cache.sync_preset(rev, preset.preview_png_base64.as_deref());
+
+            assert_eq!(tex_cache.decode_count(), rev);
+            let (w, h) = tex_cache
+                .decoded_dimensions()
+                .expect("factory PNG should decode to non-zero RGBA dimensions");
+            assert!(w >= 64 && h >= 64, "unexpected PNG dimensions {w}x{h}");
+            assert!(tex_cache.last_error().is_none());
+        }
+    }
+
+    #[test]
+    fn shared_preset_state_updates_cached_ui_model_across_all_v2_instrument_kinds() {
+        let shared = SharedPluginState::new();
+        let initial_rev = shared.revision();
+        let p0 = shared.preset();
+        let m0 = CachedPresetUiModel::from_preset(initial_rev, &p0);
+        assert_eq!(m0.preset_name, p0.name);
+        assert!(!m0.badge_pitch.is_empty());
+
+        let mut seen_wind = false;
+        let mut seen_flap_wind = false;
+        let mut seen_bowed = false;
+        let mut seen_modal = false;
+        let mut seen_string = false;
+        let mut seen_body_ir_4096 = false;
+
+        for idx in 0..factory_presets().len() {
+            let loaded = shared
+                .select_factory_preset(idx)
+                .expect("factory index must exist");
+            let rev = shared.revision();
+            assert!(rev > initial_rev);
+
+            let ui_model = CachedPresetUiModel::from_preset(rev, &loaded);
+            assert_eq!(ui_model.preset_id, loaded.id);
+
+            if ui_model.badge_body_ir.as_deref() == Some("3D Vibro-IR (4096 taps)") {
+                seen_body_ir_4096 = true;
+                let dec = ui_model
+                    .decimated_body_ir
+                    .as_ref()
+                    .expect("4096-tap body_ir must pre-decimate waveform");
+                assert_eq!(dec.tap_count, 4096);
+                assert!((dec.duration_ms - 85.333).abs() < 0.1);
+            }
+
+            match loaded.instrument_kind {
+                InstrumentKind::WindBore => {
+                    seen_wind = true;
+                    assert!(ui_model.is_wind);
+                    assert_eq!(ui_model.macro_mode, MacroUiMode::WindBore);
+                    assert!(ui_model.wind_bell_cutoff_hz > 100.0);
+                    if ui_model.is_autonomous_flap {
+                        seen_flap_wind = true;
+                        assert_eq!(ui_model.wind_harmonic_count, 26);
+                    }
+                }
+                InstrumentKind::BowedString => {
+                    seen_bowed = true;
+                    assert!(ui_model.is_bowed);
+                    assert_eq!(ui_model.macro_mode, MacroUiMode::BowedString);
+                    assert!(ui_model.badge_regime.contains("Gut"));
+                    assert!(ui_model.badge_regime.contains("Helmholtz"));
+                    assert!(ui_model.badge_geometry.contains("f_H="));
+                    assert!(ui_model.badge_geometry.contains("f_BH="));
+                    assert!(ui_model.bowed_radiated_harmonics.iter().any(|&w| w > 0.9));
+                }
+                InstrumentKind::ModalPercussion => {
+                    seen_modal = true;
+                    assert!(!ui_model.is_wind && !ui_model.is_string && !ui_model.is_bowed);
+                    assert_eq!(ui_model.macro_mode, MacroUiMode::ModalOrPluck);
+                    assert!(!ui_model.modal_modes.is_empty());
+                }
+                InstrumentKind::PluckedString => {
+                    seen_string = true;
+                    assert!(ui_model.is_string);
+                    assert_eq!(ui_model.macro_mode, MacroUiMode::ModalOrPluck);
+                    assert!(!ui_model.modal_modes.is_empty());
+                }
+            }
+        }
+        assert!(
+            seen_wind
+                && seen_flap_wind
+                && seen_bowed
+                && seen_modal
+                && seen_string
+                && seen_body_ir_4096
+        );
+
+        // Invalid JSON sets a user-visible error without corrupting the active preset
+        let prev_id = shared.preset().id.clone();
+        assert!(shared
+            .load_preset_from_json("{invalid json", Some("bad.meshvst".to_string()))
+            .is_err());
+        assert!(shared.last_error().is_some());
+        assert_eq!(shared.preset().id, prev_id);
+    }
+
+    #[test]
+    fn bowed_string_ui_model_covers_schelleng_regimes_materials_and_inline_body_ir() {
+        let samples: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (-t * 36.0).exp() * (2.0 * std::f32::consts::PI * 98.0 * t).sin()
+            })
+            .collect();
+
+        let make_bowed_preset = |mat: StringMaterialId, force_n: f32| MeshAcousticPreset {
+            version: 2,
+            id: "test_bowed_cello".to_string(),
+            name: "Test Bowed Cello".to_string(),
+            category: "Bowed String".to_string(),
+            description: "Synthetic bowed preset".to_string(),
+            source_mesh_node: Some("cello_soundbox".to_string()),
+            preview_png_base64: None,
+            instrument_kind: InstrumentKind::BowedString,
+            wind: None,
+            bowed: Some(BowedStringPreset {
+                material: mat,
+                length_m: 0.64,
+                diameter_mm: 1.38,
+                tension_n: 69.8,
+                open_fundamental_hz: 98.0,
+                wave_impedance_z0: 0.38,
+                brightness: 0.55,
+                default_bow_velocity_mps: 0.30,
+                default_bow_force_n: force_n,
+                bow_beta: 0.094,
+                bow_ribbon_width_m: 0.009,
+                soundbox: Some(SoundboxPreset {
+                    has_hollow_cavity: true,
+                    cavity_volume_litres: 26.5,
+                    port_count: 2,
+                    port_radius_mm: Some(21.7),
+                    port_length_mm: Some(3.4),
+                    top_plate_thickness_mm: Some(3.4),
+                    helmholtz_hz: Some(98.0),
+                    helmholtz_q: 10.6,
+                    top_plate_hz: 186.5,
+                    body_mode_hz: 338.0,
+                    dipole_cancel_hz: 768.0,
+                    dipole_cancel_db: 7.5,
+                    bridge_hill_hz: 2180.0,
+                    bridge_hill_gain_db: 6.8,
+                    radiation_gain: 1.28,
+                }),
+            }),
+            modal: None,
+            string: None,
+            body_ir: Some(BodyIrPayload {
+                sample_rate: 48_000,
+                radiation_gain: 1.28,
+                signature: "test_ir_sig".to_string(),
+                f32_base64: None,
+                wav_base64: None,
+                samples: samples.clone(),
+            }),
+        };
+
+        // 1. Flautando regime (very light bow force < F_min) on Steel
+        let m_flaut = CachedPresetUiModel::from_preset(
+            1,
+            &make_bowed_preset(StringMaterialId::Steel, 0.04),
+        );
+        assert_eq!(m_flaut.badge_regime, "Steel · Flautando");
+        assert_eq!(
+            m_flaut.badge_body_ir.as_deref(),
+            Some("3D Vibro-IR (4096 taps)")
+        );
+        assert_eq!(
+            MacroKnobLabels::for_mode(m_flaut.macro_mode).labels_array(),
+            [
+                "Gain",
+                "Bow Force",
+                "Bow Pos (β)",
+                "High Sheen",
+                "Vibrato",
+                "Room Reverb",
+                "Bow Attack",
+                "Ring Decay",
+            ]
+        );
+
+        // 2. Helmholtz lock regime on Gut
+        let m_helm =
+            CachedPresetUiModel::from_preset(2, &make_bowed_preset(StringMaterialId::Gut, 0.95));
+        assert_eq!(m_helm.badge_regime, "Gut · Helmholtz");
+        assert!(m_helm.badge_geometry.contains("f_H=98Hz"));
+        assert!(m_helm.badge_geometry.contains("f_BH=2180Hz"));
+
+        // 3. Raucous regime (heavy bow force > F_max) on Bronze
+        let m_rauc = CachedPresetUiModel::from_preset(
+            3,
+            &make_bowed_preset(StringMaterialId::Bronze, 9.5),
+        );
+        assert_eq!(m_rauc.badge_regime, "Bronze · Raucous");
+    }
+}
