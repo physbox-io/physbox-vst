@@ -3,7 +3,7 @@
 //! atomics, and GUI/QWERTY audition mini-keyboard queue.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use nih_plug::params::persist::PersistentField;
@@ -377,8 +377,13 @@ pub struct MeshPluginParams {
     #[id = "release_ms"]
     pub release_ms: FloatParam,
 
+    #[id = "key_noise"]
+    pub key_noise: BoolParam,
+
     /// Standalone-host normalized overrides (NaN bits = unset). Not a DAW parameter.
     host_norm: [AtomicU32; 8],
+    /// Standalone-host override for `key_noise` (`0 = unset, 1 = false, 2 = true`).
+    host_key_noise: AtomicU8,
 }
 
 impl MeshPluginParams {
@@ -387,6 +392,7 @@ impl MeshPluginParams {
             editor_state,
             preset_json: PersistedPresetField::new(shared),
             host_norm: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
+            host_key_noise: AtomicU8::new(0),
 
             master_gain: FloatParam::new(
                 "Master Gain",
@@ -480,6 +486,8 @@ impl MeshPluginParams {
             .with_smoother(SmoothingStyle::Linear(10.0))
             .with_step_size(1.0)
             .with_unit(" ms"),
+
+            key_noise: BoolParam::new("Key / Mech Noise", false),
         }
     }
 
@@ -508,7 +516,27 @@ impl MeshPluginParams {
                 return true;
             }
         }
+        if self.key_noise.as_ptr() == ptr {
+            let on = normalized >= 0.5;
+            self.host_key_noise
+                .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            return true;
+        }
         false
+    }
+
+    pub fn host_set_key_noise(&self, on: bool) {
+        self.host_key_noise
+            .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn current_key_noise(&self) -> bool {
+        match self.host_key_noise.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self.key_noise.value(),
+        }
     }
 
     /// Standalone-host value override for display (`None` in VST3/CLAP or before first edit).
@@ -553,6 +581,7 @@ impl MeshPluginParams {
             attack_sec: self.attack_ms.smoothed.next() * 0.001,
             release_sec: self.release_ms.smoothed.next() * 0.001,
             pitch_bend_range_semitones: 2.0,
+            key_noise: self.current_key_noise(),
         }
     }
 
@@ -568,6 +597,7 @@ impl MeshPluginParams {
             attack_sec: self.current_plain(6) * 0.001,
             release_sec: self.current_plain(7) * 0.001,
             pitch_bend_range_semitones: 2.0,
+            key_noise: self.current_key_noise(),
         }
     }
 }

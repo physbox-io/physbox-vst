@@ -398,6 +398,8 @@ pub struct DspMacroParams {
     pub attack_sec: f32,
     pub release_sec: f32,
     pub pitch_bend_range_semitones: f32,
+    /// Toggles mechanical key-pad / brass piston / fingerboard click transients on note-on.
+    pub key_noise: bool,
 }
 
 impl Default for DspMacroParams {
@@ -412,7 +414,82 @@ impl Default for DspMacroParams {
             attack_sec: 0.012,
             release_sec: 0.12,
             pitch_bend_range_semitones: 2.0,
+            key_noise: false,
         }
+    }
+}
+
+/// Zero-allocation mechanical key-pad / piston-valve / fingerboard click synthesizer.
+#[derive(Clone, Copy, Debug)]
+struct MechClickSynth {
+    active: bool,
+    step: u32,
+    total_steps: u32,
+    env: f32,
+    env_decay: f32,
+    y1: f32,
+    y2: f32,
+    c1: f32,
+    c2: f32,
+    rng: u32,
+}
+
+impl MechClickSynth {
+    fn new() -> Self {
+        Self {
+            active: false,
+            step: 0,
+            total_steps: 0,
+            env: 0.0,
+            env_decay: 0.99,
+            y1: 0.0,
+            y2: 0.0,
+            c1: 0.0,
+            c2: 0.0,
+            rng: 0x3a91_c7d5,
+        }
+    }
+
+    fn trigger(&mut self, sr: f32, freq_hz: f32, decay_sec: f32, gain: f32) {
+        let f = freq_hz.clamp(120.0, (sr * 0.42).max(200.0));
+        let dur = decay_sec.clamp(0.004, 0.040);
+        let r = (-6.907_755_f32 / (dur * sr)).exp();
+        let w = std::f32::consts::TAU * f / sr;
+        self.c1 = 2.0 * r * w.cos();
+        self.c2 = r * r;
+        self.y1 = gain * r * w.sin();
+        self.y2 = 0.0;
+        self.env = gain * 0.45;
+        self.env_decay = (-4.6 / (dur * 0.65 * sr)).exp();
+        self.step = 0;
+        self.total_steps = (dur * 1.4 * sr) as u32;
+        self.active = true;
+    }
+
+    #[inline]
+    fn render_sample(&mut self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let y0 = self.c1 * self.y1 - self.c2 * self.y2;
+        self.y2 = self.y1;
+        self.y1 = y0;
+        let mut x = self.rng;
+        if x == 0 {
+            x = 0x3a91_c7d5;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        let noise = ((x as i32) as f32) * (1.0 / 2_147_483_648.0);
+        let s = y0 + noise * self.env;
+        self.env *= self.env_decay;
+        self.step += 1;
+        if self.step >= self.total_steps {
+            self.active = false;
+        }
+        s
     }
 }
 
@@ -463,6 +540,7 @@ pub struct DspEngine {
     last_breath_kpa: f32,
     last_peak_l: f32,
     last_peak_r: f32,
+    mech_click: MechClickSynth,
 }
 
 impl Default for DspEngine {
@@ -499,6 +577,7 @@ impl DspEngine {
             last_breath_kpa: 0.0,
             last_peak_l: 0.0,
             last_peak_r: 0.0,
+            mech_click: MechClickSynth::new(),
         }
     }
 
@@ -662,6 +741,23 @@ impl DspEngine {
         } else {
             None
         };
+
+        if macros.key_noise {
+            let (click_hz, click_dur, click_gain) = match self.patch.kind {
+                DspInstrumentKind::WindBore => match self.patch.wind.exciter {
+                    WindExciter::BrassLip => (2250.0, 0.009, 0.095 * (0.55 + 0.45 * vel)),
+                    WindExciter::Reed | WindExciter::FluteJet => {
+                        (660.0, 0.014, 0.105 * (0.55 + 0.45 * vel))
+                    }
+                },
+                DspInstrumentKind::BowedString => (440.0, 0.013, 0.085 * (0.5 + 0.5 * vel)),
+                DspInstrumentKind::PluckedString | DspInstrumentKind::ModalPercussion => {
+                    (1150.0, 0.010, 0.080 * (0.5 + 0.5 * vel))
+                }
+            };
+            self.mech_click
+                .trigger(self.sample_rate, click_hz, click_dur, click_gain);
+        }
 
         match self.patch.kind {
             DspInstrumentKind::WindBore => {
@@ -1085,6 +1181,13 @@ impl DspEngine {
                     send_l += sl;
                     send_r += sr_s;
                 }
+            }
+            if self.mech_click.active {
+                let mc = self.mech_click.render_sample();
+                dry_l += mc;
+                dry_r += mc;
+                send_l += mc * 0.25;
+                send_r += mc * 0.25;
             }
 
             // Shared stereo 3D Vibro-Acoustic Body FIR Convolver bus (runs once for all 16 voices!)
