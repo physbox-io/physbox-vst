@@ -215,6 +215,25 @@ impl SharedPluginState {
         self.preset_revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Mutates the currently loaded `MeshAcousticPreset` in place (e.g. from Lab physics
+    /// controls or draggable acoustic graph curves), rebuilds the active DSP patch off the audio
+    /// thread, and bumps `preset_revision` so both the synth engine and UI plots update live.
+    pub fn mutate_preset(&self, mutator: impl FnOnce(&mut MeshAcousticPreset)) -> u64 {
+        let mut edited = (*self.preset()).clone();
+        mutator(&mut edited);
+        let sr = self.host_sample_rate();
+        let next_patch = edited.to_active_dsp_patch_for_rate(sr);
+        let raw_json = edited.to_pretty_json().unwrap_or_default();
+        let arc_preset = Arc::new(edited);
+
+        *self.active_patch.write() = next_patch;
+        *self.current_preset.write() = arc_preset;
+        *self.preset_json_raw.write() = raw_json;
+        *self.last_preset_error.write() = None;
+
+        self.preset_revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn select_factory_preset(&self, index: usize) -> Option<Arc<MeshAcousticPreset>> {
         let preset = factory_presets().get(index)?.clone();
         let label = format!("Factory: {}", preset.name);
@@ -476,10 +495,10 @@ impl MeshPluginParams {
 
             release_ms: FloatParam::new(
                 "Release",
-                120.0,
+                350.0,
                 FloatRange::Skewed {
                     min: 8.0,
-                    max: 2500.0,
+                    max: 5000.0,
                     factor: FloatRange::skew_factor(-1.4),
                 },
             )

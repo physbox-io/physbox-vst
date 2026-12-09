@@ -844,7 +844,7 @@ impl ModalSynthVoice {
         self.releasing = true;
         let sr = self.sample_rate;
         let ln_80db = 9.210_34_f32;
-        let rel_dur = release_sec.clamp(0.008, 3.5);
+        let rel_dur = release_sec.clamp(0.008, 5.5);
 
         for (i, p) in self.partials[..self.partial_count].iter_mut().enumerate() {
             if !p.active {

@@ -838,7 +838,7 @@ impl DspEngine {
         let note = note.min(127);
         self.mark_key_up(note);
 
-        let rel = macros.release_sec.clamp(0.008, 3.0);
+        let rel = macros.release_sec.clamp(0.008, 5.5);
         for v in self.wind_voices.iter_mut() {
             if v.active && !v.releasing && v.note == note {
                 if self.sustain_pedal {
@@ -897,7 +897,7 @@ impl DspEngine {
                 let was_down = self.sustain_pedal;
                 self.sustain_pedal = down;
                 if was_down && !down {
-                    let rel = macros.release_sec.clamp(0.008, 3.0);
+                    let rel = macros.release_sec.clamp(0.008, 5.5);
                     for i in 0..MAX_POLYPHONY {
                         let note_w = self.wind_voices[i].note;
                         if self.wind_voices[i].active

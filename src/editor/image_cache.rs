@@ -8,8 +8,10 @@ use nih_plug_egui::egui::{
 };
 
 use super::theme::{
-    studio_card, telemetry_badge, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET,
-    BG_CARD_INNER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    extract_neon_accent_from_rgba, paint_gaussian_glow, paint_neon_circle_glow,
+    paint_neon_frame_9slice, studio_card, telemetry_badge, with_alpha, InstrumentAccent,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CARD_INNER, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const MAX_IMAGE_DIM: u32 = 4096;
@@ -154,6 +156,7 @@ fn trim_ascii_equals(mut bytes: &[u8]) -> &[u8] {
 pub struct SimulationTextureCache {
     cached_key: Option<(u64, u64)>,
     decoded_dims: Option<(u32, u32)>,
+    extracted_accent: Option<InstrumentAccent>,
     last_error: Option<String>,
     texture: Option<TextureHandle>,
     /// Pending RGBA8 buffer when decoded prior to `egui::Context` upload.
@@ -175,6 +178,11 @@ impl SimulationTextureCache {
         self.decoded_dims
     }
 
+    /// Harmonized neon accent extracted ONCE from the preset's 3D render PNG (or `None` if grayscale/missing).
+    pub fn extracted_accent(&self) -> Option<InstrumentAccent> {
+        self.extracted_accent
+    }
+
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -183,8 +191,18 @@ impl SimulationTextureCache {
     /// Does not require an OpenGL context, making cache invalidation directly unit-testable.
     pub fn sync_preset(&mut self, preset_revision: u64, preview_png_base64: Option<&str>) {
         let b64_nonempty = preview_png_base64.map(str::trim).filter(|s| !s.is_empty());
-        let key = (preset_revision, hash_b64_payload(b64_nonempty));
+        let b64_hash = hash_b64_payload(b64_nonempty);
+        let key = (preset_revision, b64_hash);
         if self.cached_key == Some(key) {
+            return;
+        }
+        // If only physics parameters changed (revision bumped) while the embedded PNG is identical,
+        // keep the already-decoded GPU texture & extracted accent without re-decoding PNG bytes!
+        if b64_hash != 0
+            && self.cached_key.map(|(_, prev_h)| prev_h) == Some(b64_hash)
+            && self.decoded_dims.is_some()
+        {
+            self.cached_key = Some(key);
             return;
         }
 
@@ -192,6 +210,7 @@ impl SimulationTextureCache {
         self.texture = None;
         self.pending_rgba = None;
         self.decoded_dims = None;
+        self.extracted_accent = None;
         self.last_error = None;
 
         if let Some(b64) = b64_nonempty {
@@ -199,6 +218,8 @@ impl SimulationTextureCache {
             match decode_preview_png_base64(b64) {
                 Ok(img) => {
                     self.decoded_dims = Some((img.width, img.height));
+                    self.extracted_accent =
+                        extract_neon_accent_from_rgba(&img.rgba8, img.width, img.height);
                     self.pending_rgba = Some(img);
                 }
                 Err(err) => {
@@ -235,6 +256,178 @@ impl SimulationTextureCache {
             _ => None,
         }
     }
+}
+
+/// Clean, uncluttered recessed-glass Hero Instrument Stage for the front PLAY faceplate.
+/// Zero CAD grid noise or telemetry pill clutter — just the 3D instrument render, subtle
+/// audio-reactive neon edge glow, and quiet etched title/subtitle.
+#[allow(clippy::too_many_arguments)]
+pub fn show_hero_instrument_stage(
+    ui: &mut Ui,
+    ctx: &Context,
+    cache: &mut SimulationTextureCache,
+    preset_revision: u64,
+    preview_png_base64: Option<&str>,
+    telemetry: &ViewportTelemetry<'_>,
+    accent: InstrumentAccent,
+    glow_tex: Option<egui::TextureId>,
+    neon_frame_tex: Option<egui::TextureId>,
+    live_energy: f32,
+    active_voices: u32,
+    time_sec: f64,
+    stage_height: f32,
+) {
+    let stage_w = ui.available_width().max(260.0);
+    let stage_h = stage_height.max(180.0);
+    let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::hover());
+
+    let uploaded = cache
+        .get_or_upload_texture(ctx, preset_revision, preview_png_base64)
+        .map(|(tex, dims)| (tex.id(), dims));
+
+    if !ui.is_rect_visible(stage_rect) {
+        return;
+    }
+
+    let painter = ui.painter_at(stage_rect);
+    let cr = CornerRadius::same(12);
+    let e = live_energy.clamp(0.0, 1.0);
+    let t = time_sec as f32;
+
+    // Deep recessed matte carbon-glass display well
+    painter.rect_filled(stage_rect, cr, Color32::from_rgba_unmultiplied(11, 11, 13, 240));
+
+    // Silky smooth optical Gaussian neon spotlight behind the 3D instrument (zero banding)
+    let center = stage_rect.center();
+    let max_r = stage_rect.width().min(stage_rect.height()) * 0.78;
+    let idle_breath = 0.5 + 0.5 * (t * 1.1).sin();
+    paint_gaussian_glow(
+        &painter,
+        glow_tex,
+        center,
+        max_r * 1.15,
+        accent.primary,
+        (42.0 + 14.0 * idle_breath + 68.0 * e).min(150.0) as u8,
+    );
+    paint_gaussian_glow(
+        &painter,
+        glow_tex,
+        center + Vec2::new(max_r * 0.18, -max_r * 0.08),
+        max_r * 0.65,
+        accent.secondary,
+        (22.0 + 44.0 * e).min(95.0) as u8,
+    );
+
+    // Subtle concentric audio-reactive neon ripple only when playing
+    if e > 0.04 || active_voices > 0 {
+        for i in 0..2 {
+            let phase = (t * (0.55 + 0.8 * e) + i as f32 * 0.5) % 1.0;
+            let r = max_r * (0.34 + 0.72 * phase);
+            let fade = (1.0 - phase).powf(1.5);
+            let a = ((20.0 + 75.0 * e) * fade).clamp(0.0, 110.0) as u8;
+            painter.circle_stroke(
+                center,
+                r,
+                Stroke::new(1.2_f32 + 1.2 * e * fade, with_alpha(accent.primary, a)),
+            );
+        }
+    }
+
+    // Reserve clean bottom margin for the quiet etched instrument title
+    let image_area = Rect::from_min_max(
+        Pos2::new(stage_rect.left() + 18.0, stage_rect.top() + 14.0),
+        Pos2::new(stage_rect.right() - 18.0, stage_rect.bottom() - 42.0),
+    );
+
+    if let Some((tex_id, (img_w, img_h))) = uploaded {
+        let img_aspect = (img_w as f32) / (img_h.max(1) as f32);
+        let box_aspect = image_area.width() / image_area.height().max(1.0);
+        let fitted = if img_aspect > box_aspect {
+            let w = image_area.width();
+            Vec2::new(w, (w / img_aspect).max(1.0))
+        } else {
+            let h = image_area.height();
+            Vec2::new((h * img_aspect).max(1.0), h)
+        };
+        let img_rect = Rect::from_center_size(image_area.center(), fitted);
+
+        // Soft neon rim glow around the 3D render
+        painter.rect_stroke(
+            img_rect.expand(2.0),
+            CornerRadius::same(8),
+            Stroke::new(2.6_f32, with_alpha(accent.primary, (16.0 + 48.0 * e) as u8)),
+            StrokeKind::Outside,
+        );
+        painter.image(
+            tex_id,
+            img_rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(
+            img_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, with_alpha(accent.primary, (65.0 + 115.0 * e) as u8)),
+            StrokeKind::Outside,
+        );
+    } else {
+        draw_procedural_schematic(&painter, image_area, &telemetry.schematic);
+    }
+
+    // Quiet etched instrument name + pitch/category at bottom-left of the glass bezel
+    let title_pos = Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 28.0);
+    painter.text(
+        title_pos,
+        Align2::LEFT_CENTER,
+        telemetry.preset_name,
+        FontId::new(15.0, FontFamily::Proportional),
+        TEXT_PRIMARY,
+    );
+    let sub = format!("{}  ·  {}", telemetry.category, telemetry.badge_pitch);
+    painter.text(
+        Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 12.0),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::new(10.0, FontFamily::Monospace),
+        with_alpha(accent.primary, 200),
+    );
+
+    // Subtle glowing 3D-IR status pip at bottom-right when present
+    if telemetry.badge_body_ir.is_some() {
+        let pip_pos = Pos2::new(stage_rect.right() - 16.0, stage_rect.bottom() - 18.0);
+        let ir_galley = painter.layout_no_wrap(
+            "3D BODY IR".to_string(),
+            FontId::new(9.0, FontFamily::Monospace),
+            TEXT_SECONDARY,
+        );
+        let dot_x = pip_pos.x - ir_galley.size().x - 10.0;
+        paint_neon_circle_glow(&painter, Pos2::new(dot_x, pip_pos.y), 2.8, ACCENT_EMERALD, 0.8);
+        painter.circle_filled(Pos2::new(dot_x, pip_pos.y), 2.6, ACCENT_EMERALD);
+        painter.galley(
+            Pos2::new(pip_pos.x - ir_galley.size().x, pip_pos.y - ir_galley.size().y * 0.5),
+            ir_galley,
+            TEXT_SECONDARY,
+        );
+    }
+
+    // Subtle top glass specular reflection line
+    painter.line_segment(
+        [
+            Pos2::new(stage_rect.left() + 20.0, stage_rect.top() + 1.5),
+            Pos2::new(stage_rect.right() - 20.0, stage_rect.top() + 1.5),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+    );
+
+    // Genuine 9-slice optical Gaussian neon-tube glow around the recessed glass bay
+    paint_neon_frame_9slice(
+        ui.painter(),
+        neon_frame_tex,
+        stage_rect,
+        12,
+        accent.primary,
+        0.35 + e * 0.65,
+    );
 }
 
 /// Renders the Mesh 3D Simulation Viewport Card (cached PNG render + CAD grid + telemetry badges).

@@ -23,7 +23,8 @@ use nih_plug_egui::egui::{ComboBox, FontFamily, FontId, RichText, Ui};
 
 use crate::dsp::{DspEngine, DspMacroParams};
 use crate::editor::theme::{
-    header_bar_frame, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, TEXT_MUTED, TEXT_SECONDARY,
+    header_bar_frame, paint_neon_frame_9slice, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE,
+    TEXT_MUTED, TEXT_SECONDARY,
 };
 use crate::editor::HostBar;
 use crate::params::{AuditionEvent, MeshPluginParams, SharedPluginState};
@@ -239,12 +240,30 @@ impl AudioHandle {
     }
 }
 
-/// Lists the names of all output devices on the default cpal host.
-pub fn list_output_devices() -> Vec<String> {
-    let host = cpal::default_host();
+#[cfg(all(target_os = "windows", feature = "asio"))]
+fn open_asio_control_panel() {
+    extern "C" {
+        #[link_name = "?ASIOControlPanel@@YAJXZ"]
+        fn asio_control_panel() -> i32;
+    }
+    // SAFETY: `asio.lib` is statically linked via `cpal/asio` (`asio-sys`), and this is only
+    // invoked while an ASIO stream is active (driver loaded & initialized).
+    unsafe {
+        let _ = asio_control_panel();
+    }
+}
+
+/// Lists the names of all output devices on the specified cpal host (falling back to default host).
+pub fn list_output_devices_for_host(host_id: cpal::HostId) -> Vec<String> {
+    let host = cpal::host_from_id(host_id).unwrap_or_else(|_| cpal::default_host());
     host.output_devices()
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default()
+}
+
+/// Lists the names of all output devices on the default cpal host.
+pub fn list_output_devices() -> Vec<String> {
+    list_output_devices_for_host(cpal::default_host().id())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,7 +333,10 @@ fn try_open_config(
         SampleFormat::F64 => build_typed::<f64>(device, &config, renderer, err),
         SampleFormat::I16 => build_typed::<i16>(device, &config, renderer, err),
         SampleFormat::I32 => build_typed::<i32>(device, &config, renderer, err),
+        SampleFormat::I64 => build_typed::<i64>(device, &config, renderer, err),
         SampleFormat::U16 => build_typed::<u16>(device, &config, renderer, err),
+        SampleFormat::U32 => build_typed::<u32>(device, &config, renderer, err),
+        SampleFormat::U64 => build_typed::<u64>(device, &config, renderer, err),
         SampleFormat::I8 => build_typed::<i8>(device, &config, renderer, err),
         SampleFormat::U8 => build_typed::<u8>(device, &config, renderer, err),
         other => Err(format!("unsupported sample format {other:?}")),
@@ -343,12 +365,17 @@ fn try_open_device(
     shared: &Arc<SharedPluginState>,
     midi: &Arc<MidiRing>,
 ) -> Result<AudioHandle, String> {
-    let mut candidates: Vec<SupportedStreamConfig> = Vec::new();
-    // 1. The device's own shared-mode mix format. This always works on WASAPI.
+    let mut last_err = String::new();
+    // 1. Try the device's own default config immediately BEFORE probing `supported_output_configs()`
+    //    (essential on ASIO where probing multiple sample rates can reset/lock the driver).
     if let Ok(c) = device.default_output_config() {
-        candidates.push(c);
+        match try_open_config(host_name, device_name, device, &c, params, shared, midi) {
+            Ok(h) => return Ok(h),
+            Err(e) => last_err = e,
+        }
     }
-    // 2. Any other supported format, preferring stereo near 48 kHz.
+    // 2. Fallback: try other supported formats, preferring stereo near 48 kHz.
+    let mut candidates: Vec<SupportedStreamConfig> = Vec::new();
     if let Ok(iter) = device.supported_output_configs() {
         let mut ranges: Vec<_> = iter.filter(|r| r.channels() > 0).collect();
         ranges.sort_by_key(|r| {
@@ -361,9 +388,12 @@ fn try_open_device(
         }
     }
     if candidates.is_empty() {
-        return Err("no usable output configuration".into());
+        return Err(if last_err.is_empty() {
+            "no usable output configuration".into()
+        } else {
+            last_err
+        });
     }
-    let mut last_err = String::new();
     for cfg in candidates.iter().take(6) {
         match try_open_config(host_name, device_name, device, cfg, params, shared, midi) {
             Ok(h) => return Ok(h),
@@ -374,13 +404,60 @@ fn try_open_device(
 }
 
 fn open_best_output(
+    host_id: cpal::HostId,
     selected: Option<&str>,
     params: &Arc<MeshPluginParams>,
     shared: &Arc<SharedPluginState>,
     midi: &Arc<MidiRing>,
 ) -> Result<AudioHandle, String> {
-    let host = cpal::default_host();
+    let host = cpal::host_from_id(host_id).unwrap_or_else(|_| cpal::default_host());
     let host_name = host.id().name().to_string();
+    let is_asio = host_name.eq_ignore_ascii_case("ASIO");
+
+    // CRITICAL FOR ASIO: Steinberg's ASIO SDK (`asio-sys`) holds a single global `theAsioDriver`
+    // pointer, and `cpal`'s `Devices::next()` calls `load_driver()` on every driver it yields!
+    // Never `.collect()` all ASIO devices into a Vec — stop iterating immediately on the chosen
+    // driver so subsequent drivers (like FlexASIO) cannot overwrite the active ASIO singleton.
+    if is_asio {
+        if let Some(target) = selected {
+            if let Ok(iter) = host.output_devices() {
+                for device in iter {
+                    let Ok(name) = device.name() else {
+                        continue;
+                    };
+                    if name == target {
+                        return try_open_device(&host_name, &name, &device, params, shared, midi);
+                    }
+                }
+            }
+            return Err(format!("ASIO driver '{target}' not found"));
+        } else {
+            if let Some(device) = host.default_output_device() {
+                let name = device.name().unwrap_or_else(|_| "Default ASIO".into());
+                if let Ok(h) = try_open_device(&host_name, &name, &device, params, shared, midi) {
+                    return Ok(h);
+                }
+            }
+            let mut errors = Vec::new();
+            if let Ok(iter) = host.output_devices() {
+                for device in iter {
+                    let Ok(name) = device.name() else {
+                        continue;
+                    };
+                    match try_open_device(&host_name, &name, &device, params, shared, midi) {
+                        Ok(h) => return Ok(h),
+                        Err(e) => errors.push(format!("{name}: {e}")),
+                    }
+                }
+            }
+            return Err(if errors.is_empty() {
+                "No ASIO output devices found".into()
+            } else {
+                errors.join(" | ")
+            });
+        }
+    }
+
     let default_name = host.default_output_device().and_then(|d| d.name().ok());
     let mut devices: Vec<(String, cpal::Device)> = host
         .output_devices()
@@ -471,10 +548,12 @@ pub struct StandaloneHost {
     params: Arc<MeshPluginParams>,
     shared: Arc<SharedPluginState>,
     midi_ring: Arc<MidiRing>,
+    available_hosts: Vec<cpal::HostId>,
+    selected_host: cpal::HostId,
     pub audio: Option<AudioHandle>,
     pub audio_error: Option<String>,
     audio_devices: Vec<String>,
-    /// `None` = automatic (Windows default output, falling back across other devices).
+    /// `None` = automatic (host default output, falling back across other devices).
     selected_audio: Option<String>,
     midi_conns: Vec<MidiInputConnection<()>>,
     midi_ports: Vec<String>,
@@ -485,10 +564,14 @@ pub struct StandaloneHost {
 
 impl StandaloneHost {
     pub fn new(params: Arc<MeshPluginParams>, shared: Arc<SharedPluginState>) -> Self {
+        let available_hosts = cpal::available_hosts();
+        let selected_host = cpal::default_host().id();
         Self {
             params,
             shared,
             midi_ring: Arc::new(MidiRing::new()),
+            available_hosts,
+            selected_host,
             audio: None,
             audio_error: None,
             audio_devices: Vec::new(),
@@ -501,8 +584,15 @@ impl StandaloneHost {
     }
 
     pub fn start_audio(&mut self) {
+        let had_audio = self.audio.is_some();
         self.audio = None; // drop (stop) any previous stream first
+        if had_audio && self.selected_host.name().eq_ignore_ascii_case("ASIO") {
+            // Give Windows Audio Engine a brief moment to release the WASAPI endpoint
+            // before ASIO claims exclusive control of the USB audio interface.
+            std::thread::sleep(Duration::from_millis(90));
+        }
         match open_best_output(
+            self.selected_host,
             self.selected_audio.as_deref(),
             &self.params,
             &self.shared,
@@ -517,7 +607,7 @@ impl StandaloneHost {
     }
 
     pub fn refresh_audio_devices(&mut self) {
-        self.audio_devices = list_output_devices();
+        self.audio_devices = list_output_devices_for_host(self.selected_host);
     }
 
     pub fn refresh_midi_ports(&mut self) {
@@ -580,7 +670,13 @@ impl StandaloneHost {
 }
 
 impl HostBar for StandaloneHost {
-    fn draw(&mut self, ui: &mut Ui) {
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        accent: nih_plug_egui::egui::Color32,
+        neon_frame_tex: Option<nih_plug_egui::egui::TextureId>,
+    ) {
+        let mut pick_host: Option<cpal::HostId> = None;
         let mut pick_audio: Option<Option<String>> = None;
         let mut pick_midi: Option<Option<String>> = None;
         let mut refresh = false;
@@ -590,8 +686,45 @@ impl HostBar for StandaloneHost {
             self.audio_error = Some(err);
         }
 
-        header_bar_frame().show(ui, |ui| {
+        let bar_resp = header_bar_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                // Driver selector (WASAPI / ASIO) when multiple cpal hosts are compiled in
+                if self.available_hosts.len() > 1 {
+                    ui.label(
+                        RichText::new("DRIVER")
+                            .font(FontId::new(10.0, FontFamily::Proportional))
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ComboBox::from_id_salt("mesh_host_audio_driver")
+                        .width(78.0)
+                        .selected_text(self.selected_host.name())
+                        .show_ui(ui, |ui| {
+                            for &hid in &self.available_hosts {
+                                if ui
+                                    .selectable_label(self.selected_host == hid, hid.name())
+                                    .clicked()
+                                {
+                                    pick_host = Some(hid);
+                                }
+                            }
+                        });
+
+                    #[cfg(all(target_os = "windows", feature = "asio"))]
+                    if self.selected_host.name().eq_ignore_ascii_case("ASIO")
+                        && self.audio.is_some()
+                    {
+                        if ui
+                            .small_button("ASIO Panel")
+                            .on_hover_text("Open the active ASIO driver's hardware control panel")
+                            .clicked()
+                        {
+                            open_asio_control_panel();
+                        }
+                    }
+                }
+
                 ui.label(
                     RichText::new("AUDIO OUT")
                         .font(FontId::new(10.0, FontFamily::Proportional))
@@ -608,7 +741,7 @@ impl HostBar for StandaloneHost {
                     None => format!("Auto: {active_name}"),
                 };
                 ComboBox::from_id_salt("mesh_host_audio_device")
-                    .width((ui.available_width() * 0.34).clamp(140.0, 320.0))
+                    .width((ui.available_width() * 0.24).clamp(120.0, 230.0))
                     .selected_text(shown)
                     .show_ui(ui, |ui| {
                         if ui
@@ -634,12 +767,13 @@ impl HostBar for StandaloneHost {
                 } else if let Some(a) = &self.audio {
                     ui.label(
                         RichText::new(format!(
-                            "{:.1} kHz · {}ch · {} Active",
+                            "{:.1}kHz · {}ch · {} · {}",
                             a.sample_rate as f32 / 1000.0,
                             a.channels,
+                            a.sample_format,
                             a.host_name
                         ))
-                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .font(FontId::new(10.0, FontFamily::Monospace))
                         .color(ACCENT_EMERALD),
                     );
                 }
@@ -690,11 +824,27 @@ impl HostBar for StandaloneHost {
                 }
             });
         });
+        paint_neon_frame_9slice(
+            ui.painter(),
+            neon_frame_tex,
+            bar_resp.response.rect,
+            10,
+            accent,
+            0.22,
+        );
 
         if refresh {
             self.refresh_audio_devices();
             self.connect_midi();
             if self.audio.is_none() || self.audio_error.is_some() {
+                self.start_audio();
+            }
+        }
+        if let Some(hid) = pick_host {
+            if hid != self.selected_host {
+                self.selected_host = hid;
+                self.selected_audio = None;
+                self.refresh_audio_devices();
                 self.start_audio();
             }
         }

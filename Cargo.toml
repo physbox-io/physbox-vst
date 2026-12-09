@@ -27,6 +27,7 @@ required-features = ["standalone"]
 default = ["vst3"]
 vst3 = ["nih_plug/vst3"]
 standalone = ["dep:eframe", "dep:cpal", "dep:midir"]
+asio = ["standalone", "cpal/asio"]
 
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["assert_process_allocs"] }

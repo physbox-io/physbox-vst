@@ -5,11 +5,13 @@ use std::f32::consts::TAU;
 
 use nih_plug::prelude::{Param, ParamSetter};
 use nih_plug_egui::egui::{
-    self, Align2, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, Ui, Vec2, Widget,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextEdit, TextureId, Ui, Vec2, Widget,
 };
 
 use super::theme::{
-    BG_CARD_INNER, BG_ELEVATED, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    lerp_color, paint_gaussian_glow, with_alpha, BG_CARD_INNER, BG_ELEVATED, BORDER_SUBTLE,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const ARC_START_RAD: f32 = 0.75 * std::f32::consts::PI; // 135 deg (bottom-left)
@@ -134,6 +136,10 @@ pub struct MacroKnob<'a, P: Param> {
     diameter: f32,
     /// Standalone-host normalized value (the host cannot write `FloatParam` directly).
     norm_override: Option<f32>,
+    /// Optional embedded machined aluminum knob cap texture (`knob_cap.png`).
+    cap_texture: Option<TextureId>,
+    /// Optional smooth radial Gaussian bloom texture (`glow_disc.png`).
+    glow_texture: Option<TextureId>,
 }
 
 impl<'a, P: Param> MacroKnob<'a, P> {
@@ -151,11 +157,23 @@ impl<'a, P: Param> MacroKnob<'a, P> {
             accent,
             diameter: 48.0,
             norm_override: None,
+            cap_texture: None,
+            glow_texture: None,
         }
     }
 
     pub fn with_norm_override(mut self, norm: Option<f32>) -> Self {
         self.norm_override = norm;
+        self
+    }
+
+    pub fn with_cap_texture(mut self, tex: Option<TextureId>) -> Self {
+        self.cap_texture = tex;
+        self
+    }
+
+    pub fn with_glow_texture(mut self, tex: Option<TextureId>) -> Self {
+        self.glow_texture = tex;
         self
     }
 
@@ -197,56 +215,110 @@ impl<'a, P: Param> MacroKnob<'a, P> {
 
 impl<P: Param> Widget for MacroKnob<'_, P> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let total_size = Vec2::new((self.diameter + 34.0).max(78.0), self.diameter + 36.0);
+        let is_hero = self.diameter >= 64.0;
+        let label_font = if is_hero { 11.5 } else { 10.2 };
+        let val_font = if is_hero { 10.5 } else { 9.5 };
+        let footer_h = if is_hero { 44.0 } else { 37.0 };
+        let total_size = Vec2::new(
+            (self.diameter + if is_hero { 36.0 } else { 24.0 }).max(64.0),
+            self.diameter + footer_h,
+        );
         let (rect, mut response) = ui.allocate_exact_size(total_size, Sense::click_and_drag());
 
         let drag_mem_id = response.id.with("knob_norm_accum");
-
-        if response.double_clicked()
-            || (response.clicked() && ui.input(|i| i.modifiers.command || i.modifiers.ctrl))
-        {
-            self.reset_to_default();
-            response.mark_changed();
-        } else {
-            if response.drag_started() {
-                self.setter.begin_set_parameter(self.param);
-                ui.memory_mut(|m| {
-                    m.data.insert_temp(drag_mem_id, self.current_norm());
-                });
-            }
-
-            if response.dragged() {
-                let delta = response.drag_delta();
-                let sensitivity = if ui.input(|i| i.modifiers.shift) {
-                    0.00085
-                } else {
-                    0.0055
-                };
-                // Vertical drag up increases, horizontal drag right also subtly assists
-                let step = (-delta.y + 0.35 * delta.x) * sensitivity;
-                let prev = ui.memory(|m| {
-                    m.data
-                        .get_temp::<f32>(drag_mem_id)
-                        .unwrap_or_else(|| self.current_norm())
-                });
-                let next = (prev + step).clamp(0.0, 1.0);
-                ui.memory_mut(|m| m.data.insert_temp(drag_mem_id, next));
-                self.set_normalized(next);
-                response.mark_changed();
-            }
-
-            if response.drag_stopped() {
-                self.setter.end_set_parameter(self.param);
-            }
-        }
+        let edit_open_id = response.id.with("knob_text_edit_open");
+        let edit_buf_id = response.id.with("knob_text_edit_buf");
 
         let val_str = match self.norm_override {
             Some(n) => self.param.normalized_value_to_string(n, true),
             None => self.param.to_string(),
         };
+
+        let knob_center = Pos2::new(rect.center().x, rect.top() + self.diameter * 0.5 + 5.0);
+        let outer_r = self.diameter * 0.49;
+        let body_r = self.diameter * 0.40;
+        let label_y = knob_center.y + outer_r + if is_hero { 12.0 } else { 9.0 };
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(rect.center().x, label_y + if is_hero { 16.0 } else { 13.5 }),
+            Vec2::new((total_size.x - 10.0).max(58.0), if is_hero { 18.0 } else { 15.5 }),
+        );
+
+        let mut is_editing = ui.memory(|m| m.data.get_temp::<bool>(edit_open_id).unwrap_or(false));
+
+        let clicked_pill = response.clicked()
+            && !ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
+            && response
+                .interact_pointer_pos()
+                .map(|p| pill_rect.expand(2.0).contains(p))
+                .unwrap_or(false);
+
+        if (response.secondary_clicked() || clicked_pill) && !is_editing {
+            is_editing = true;
+            ui.memory_mut(|m| {
+                m.data.insert_temp(edit_open_id, true);
+                m.data.insert_temp(edit_buf_id, val_str.clone());
+            });
+        }
+
+        if !is_editing {
+            if response.double_clicked()
+                || (response.clicked() && ui.input(|i| i.modifiers.command || i.modifiers.ctrl))
+            {
+                self.reset_to_default();
+                response.mark_changed();
+            } else {
+                if response.drag_started() {
+                    self.setter.begin_set_parameter(self.param);
+                    ui.memory_mut(|m| {
+                        m.data.insert_temp(drag_mem_id, self.current_norm());
+                    });
+                }
+
+                if response.dragged() {
+                    let delta = response.drag_delta();
+                    let sensitivity = if ui.input(|i| i.modifiers.shift) {
+                        0.00085
+                    } else {
+                        0.0052
+                    };
+                    let step = (-delta.y + 0.35 * delta.x) * sensitivity;
+                    let prev = ui.memory(|m| {
+                        m.data
+                            .get_temp::<f32>(drag_mem_id)
+                            .unwrap_or_else(|| self.current_norm())
+                    });
+                    let next = (prev + step).clamp(0.0, 1.0);
+                    ui.memory_mut(|m| m.data.insert_temp(drag_mem_id, next));
+                    self.set_normalized(next);
+                    response.mark_changed();
+                }
+
+                if response.drag_stopped() {
+                    self.setter.end_set_parameter(self.param);
+                }
+
+                // Mouse-wheel nudge while hovered
+                if response.hovered() {
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.25 {
+                        let step_scale = if ui.input(|i| i.modifiers.shift) {
+                            0.0004
+                        } else {
+                            0.0018
+                        };
+                        let next = (self.current_norm() + scroll_y * step_scale).clamp(0.0, 1.0);
+                        self.setter.begin_set_parameter(self.param);
+                        self.set_normalized(next);
+                        self.setter.end_set_parameter(self.param);
+                        response.mark_changed();
+                    }
+                }
+            }
+        }
+
         let hover_txt = if let Some(hint) = self.physics_hint {
             format!(
-                "{} ({}): {}\n{}\nDrag vertically (Shift = fine, Double-click / Ctrl+click = reset)",
+                "{} ({}): {}\n{}\nDrag / Scroll (Shift = fine) · Click value to type · Double-click = reset",
                 self.label,
                 self.param.name(),
                 val_str,
@@ -254,112 +326,241 @@ impl<P: Param> Widget for MacroKnob<'_, P> {
             )
         } else {
             format!(
-                "{} ({}): {}\nDrag vertically (Shift = fine, Double-click / Ctrl+click = reset)",
+                "{} ({}): {}\nDrag / Scroll (Shift = fine) · Click value to type · Double-click = reset",
                 self.label,
                 self.param.name(),
                 val_str
             )
         };
-        response = response.on_hover_text(hover_txt);
+        if !is_editing {
+            response = response.on_hover_text(hover_txt);
+        }
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
-            let knob_center = Pos2::new(rect.center().x, rect.top() + self.diameter * 0.5 + 3.0);
-            let outer_r = self.diameter * 0.46;
-            let body_r = self.diameter * 0.34;
 
             let unmod_norm = self.current_norm().clamp(0.0, 1.0);
             let mod_norm = self
                 .norm_override
                 .unwrap_or_else(|| self.param.modulated_normalized_value())
                 .clamp(0.0, 1.0);
+            let active_hl = response.hovered() || response.dragged() || is_editing;
 
-            // Background arc track
+            // Subtle machined dial tick marks around the 270 deg sweep
+            let tick_count = if is_hero { 15usize } else { 11usize };
+            for i in 0..tick_count {
+                let frac = i as f32 / (tick_count - 1) as f32;
+                let a = ARC_START_RAD + ARC_SWEEP_RAD * frac;
+                let dir = Vec2::new(a.cos(), a.sin());
+                let lit = frac <= mod_norm + 0.01;
+                let major = i == 0 || i == tick_count - 1 || i == tick_count / 2;
+                let t0 = knob_center + dir * (outer_r + 2.2);
+                let t1 = knob_center + dir * (outer_r + if major { 5.4 } else { 3.6 });
+                painter.line_segment(
+                    [t0, t1],
+                    Stroke::new(
+                        if major { 1.3_f32 } else { 0.85_f32 },
+                        if lit {
+                            with_alpha(self.accent, 185)
+                        } else {
+                            with_alpha(BORDER_SUBTLE, 130)
+                        },
+                    ),
+                );
+            }
+
+            // Recessed dark arc track
             draw_arc(
                 painter,
                 knob_center,
                 outer_r,
                 ARC_START_RAD,
                 ARC_SWEEP_RAD,
-                Stroke::new(3.2_f32, BG_CARD_INNER),
-                28,
+                Stroke::new(if is_hero { 4.2_f32 } else { 3.4_f32 }, BG_CARD_INNER),
+                30,
             );
 
-            // Active value arc
+            // Genuine optical Gaussian neon arc bloom along the active sweep (silky, zero crayon edges!)
             if mod_norm > 0.003 {
-                let glow = Color32::from_rgba_unmultiplied(
-                    self.accent.r(),
-                    self.accent.g(),
-                    self.accent.b(),
-                    if response.hovered() || response.dragged() {
-                        255
-                    } else {
-                        215
-                    },
+                let segs = ((32.0 * mod_norm).ceil() as usize).max(3);
+                let sweep = ARC_SWEEP_RAD * mod_norm;
+
+                // Stamp smooth radial Gaussian discs along the active arc for real optical bloom
+                let bloom_pts = ((16.0 * mod_norm).ceil() as usize).max(2);
+                let bloom_r = if is_hero { 16.0 } else { 11.5 };
+                let bloom_a = if active_hl { 72u8 } else { 48u8 };
+                for i in 0..=bloom_pts {
+                    let t = i as f32 / bloom_pts as f32;
+                    let a = ARC_START_RAD + sweep * t;
+                    let pt = knob_center + Vec2::new(a.cos(), a.sin()) * outer_r;
+                    paint_gaussian_glow(painter, self.glow_texture, pt, bloom_r, self.accent, bloom_a);
+                }
+
+                // Crisp luminous neon tube + white-hot inner filament
+                draw_arc(
+                    painter,
+                    knob_center,
+                    outer_r,
+                    ARC_START_RAD,
+                    sweep,
+                    Stroke::new(
+                        if is_hero { 3.2_f32 } else { 2.4_f32 },
+                        self.accent,
+                    ),
+                    segs,
                 );
                 draw_arc(
                     painter,
                     knob_center,
                     outer_r,
                     ARC_START_RAD,
-                    ARC_SWEEP_RAD * mod_norm,
-                    Stroke::new(3.4_f32, glow),
-                    ((28.0 * mod_norm).ceil() as usize).max(3),
+                    sweep,
+                    Stroke::new(
+                        if is_hero { 1.3_f32 } else { 1.0_f32 },
+                        lerp_color(self.accent, Color32::WHITE, if active_hl { 0.65 } else { 0.45 }),
+                    ),
+                    segs,
                 );
             }
 
-            // Rotor body + rim
-            let cap_fill = if response.dragged() {
-                Color32::from_rgb(32, 44, 66)
-            } else if response.hovered() {
-                Color32::from_rgb(28, 39, 58)
+            // Photorealistic machined aluminum knob cap sprite (or clean vector fallback)
+            if let Some(tex_id) = self.cap_texture {
+                // `knob_cap.png` has outer radius at ~0.85 of half-size, so expand rect slightly
+                let sprite_size = Vec2::splat(body_r * 2.36);
+                let sprite_rect = Rect::from_center_size(knob_center, sprite_size);
+                let tint = if response.dragged() {
+                    Color32::from_rgb(255, 255, 255)
+                } else if response.hovered() {
+                    Color32::from_rgb(245, 248, 255)
+                } else {
+                    Color32::from_rgb(232, 236, 244)
+                };
+                painter.image(
+                    tex_id,
+                    sprite_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    tint,
+                );
             } else {
-                BG_ELEVATED
-            };
-            painter.circle_filled(knob_center, body_r, cap_fill);
-            painter.circle_stroke(
-                knob_center,
-                body_r,
-                Stroke::new(
-                    1.2_f32,
-                    if response.hovered() || response.dragged() {
-                        self.accent
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                ),
-            );
+                painter.circle_filled(knob_center, body_r, BG_ELEVATED);
+                painter.circle_stroke(
+                    knob_center,
+                    body_r,
+                    Stroke::new(1.2_f32, if active_hl { self.accent } else { BORDER_SUBTLE }),
+                );
+            }
 
-            // Pointer needle
+            // Crisp neon-lit hardware indicator line & LED pip on the rotating cap
             let angle = ARC_START_RAD + ARC_SWEEP_RAD * unmod_norm;
             let dir = Vec2::new(angle.cos(), angle.sin());
-            let p_inner = knob_center + dir * (body_r * 0.28);
-            let p_outer = knob_center + dir * (body_r * 0.84);
-            painter.line_segment([p_inner, p_outer], Stroke::new(2.1_f32, TEXT_PRIMARY));
-            painter.circle_filled(knob_center, 2.0, TEXT_MUTED);
+            let p_inner = knob_center + dir * (body_r * 0.24);
+            let p_outer = knob_center + dir * (body_r * 0.72);
+            painter.line_segment(
+                [p_inner, p_outer],
+                Stroke::new(if is_hero { 2.6_f32 } else { 2.0_f32 }, Color32::from_rgb(238, 244, 255)),
+            );
+            paint_gaussian_glow(
+                painter,
+                self.glow_texture,
+                p_outer,
+                if is_hero { 10.5 } else { 7.5 },
+                self.accent,
+                if active_hl { 185 } else { 125 },
+            );
+            painter.circle_filled(
+                p_outer,
+                if is_hero { 2.3 } else { 1.8 },
+                lerp_color(self.accent, Color32::WHITE, 0.35),
+            );
 
-            // Context-aware parameter subtitle/label
-            let label_y = knob_center.y + outer_r + 9.0;
+            // Etched parameter label
             painter.text(
                 Pos2::new(rect.center().x, label_y),
                 Align2::CENTER_CENTER,
                 self.label,
-                FontId::new(10.5, FontFamily::Proportional),
-                TEXT_SECONDARY,
+                FontId::new(label_font, FontFamily::Proportional),
+                if active_hl { TEXT_PRIMARY } else { TEXT_SECONDARY },
             );
 
-            // Live formatted value
-            painter.text(
-                Pos2::new(rect.center().x, label_y + 13.0),
-                Align2::CENTER_CENTER,
-                &val_str,
-                FontId::new(10.0, FontFamily::Monospace),
-                if response.dragged() || response.hovered() {
-                    self.accent
-                } else {
-                    TEXT_PRIMARY
-                },
+            // Value readout pill
+            if !is_editing {
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(5),
+                    if active_hl {
+                        with_alpha(self.accent, 26)
+                    } else {
+                        Color32::from_rgba_unmultiplied(11, 11, 13, 210)
+                    },
+                );
+                painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(5),
+                    Stroke::new(
+                        1.0_f32,
+                        if active_hl {
+                            with_alpha(self.accent, 150)
+                        } else {
+                            with_alpha(BORDER_SUBTLE, 95)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &val_str,
+                    FontId::new(val_font, FontFamily::Monospace),
+                    if active_hl {
+                        lerp_color(self.accent, Color32::WHITE, 0.22)
+                    } else {
+                        TEXT_PRIMARY
+                    },
+                );
+            }
+        }
+
+        // Inline typeable numeric input inside the pill rect when editing
+        if is_editing {
+            let mut buf = ui.memory(|m| {
+                m.data
+                    .get_temp::<String>(edit_buf_id)
+                    .unwrap_or_else(|| val_str.clone())
+            });
+            let edit_resp = ui.put(
+                pill_rect.expand2(Vec2::new(2.0, 1.5)),
+                TextEdit::singleline(&mut buf)
+                    .font(FontId::new(val_font, FontFamily::Monospace))
+                    .horizontal_align(egui::Align::Center)
+                    .frame(true),
             );
+            if !edit_resp.has_focus() && !edit_resp.lost_focus() {
+                edit_resp.request_focus();
+            }
+            let pressed_enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let pressed_esc = ui.input(|i| i.key_pressed(Key::Escape));
+
+            if pressed_enter || edit_resp.lost_focus() {
+                if !pressed_esc {
+                    if let Some(parsed_norm) = self.param.string_to_normalized_value(buf.trim()) {
+                        self.setter.begin_set_parameter(self.param);
+                        self.set_normalized(parsed_norm);
+                        self.setter.end_set_parameter(self.param);
+                        response.mark_changed();
+                    }
+                }
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(edit_open_id, false);
+                });
+            } else if pressed_esc {
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(edit_open_id, false);
+                });
+            } else {
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(edit_buf_id, buf);
+                });
+            }
         }
 
         response

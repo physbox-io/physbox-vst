@@ -9,8 +9,8 @@ use nih_plug_egui::egui::{
 };
 
 use super::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, BG_CARD, BG_CARD_INNER, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    with_alpha, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, BG_CARD, BG_CARD_INNER,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const MAX_PRESET_BYTES: u64 = 16 * 1024 * 1024; // 16 MB safety cap
@@ -580,45 +580,69 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Draws a compact stereo output VU bar (`L` and `R`) in the header bar.
+/// Draws a sleek segmented neon LED stereo output meter (`L` and `R`) in the top strip.
 pub fn draw_stereo_vu_meter(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for (ch, pk) in [("L", peak_l), ("R", peak_r)] {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    RichText::new(ch)
-                        .font(FontId::new(8.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
-                );
-                let (r, _) = ui.allocate_exact_size(Vec2::new(62.0, 6.0), egui::Sense::hover());
-                if ui.is_rect_visible(r) {
-                    let p = ui.painter();
-                    p.rect_filled(r, CornerRadius::same(2), BG_CARD_INNER);
-                    // Map amplitude [0..1] via perceptual sqrt curve
-                    let level = pk.clamp(0.0, 1.25).sqrt().clamp(0.0, 1.0);
-                    if level > 0.01 {
-                        let col = if pk > 0.98 {
-                            ACCENT_ROSE
-                        } else if pk > 0.72 {
-                            ACCENT_AMBER
-                        } else {
-                            ACCENT_EMERALD
-                        };
-                        let fill = Rect::from_min_size(r.min, Vec2::new(r.width() * level, r.height()));
-                        p.rect_filled(fill, CornerRadius::same(2), col);
-                    }
-                    p.rect_stroke(
-                        r,
-                        CornerRadius::same(2),
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
-                        StrokeKind::Inside,
+    ui.allocate_ui_with_layout(
+        Vec2::new(82.0, 18.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.5;
+            for (ch, pk) in [("L", peak_l), ("R", peak_r)] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new(ch)
+                            .font(FontId::new(8.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                     );
-                }
-            });
-        }
-    });
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(66.0, 6.5), egui::Sense::hover());
+                    if ui.is_rect_visible(r) {
+                        let p = ui.painter();
+                        p.rect_filled(r, CornerRadius::same(3), BG_CARD_INNER);
+                        let level = pk.clamp(0.0, 1.25).sqrt().clamp(0.0, 1.0);
+                        let segs = 12usize;
+                        let gap = 1.4_f32;
+                        let seg_w =
+                            ((r.width() - 4.0) - gap * (segs as f32 - 1.0)) / (segs as f32);
+                        let lit = (level * segs as f32).ceil() as usize;
+                        for i in 0..segs {
+                            let x0 = r.left() + 2.0 + (i as f32) * (seg_w + gap);
+                            let sr = Rect::from_min_size(
+                                Pos2::new(x0, r.top() + 1.2),
+                                Vec2::new(seg_w.max(1.5), r.height() - 2.4),
+                            );
+                            let col = if i >= 10 {
+                                ACCENT_ROSE
+                            } else if i >= 7 {
+                                ACCENT_AMBER
+                            } else if i >= 4 {
+                                ACCENT_CYAN
+                            } else {
+                                ACCENT_EMERALD
+                            };
+                            if i < lit && level > 0.01 {
+                                p.rect_filled(
+                                    sr.expand(0.8),
+                                    CornerRadius::same(2),
+                                    with_alpha(col, 65),
+                                );
+                                p.rect_filled(sr, CornerRadius::same(1), col);
+                            } else {
+                                p.rect_filled(sr, CornerRadius::same(1), with_alpha(col, 22));
+                            }
+                        }
+                        p.rect_stroke(
+                            r,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0_f32, with_alpha(BORDER_SUBTLE, 145)),
+                            StrokeKind::Inside,
+                        );
+                    }
+                });
+            }
+        },
+    );
 }
 
 #[cfg(test)]

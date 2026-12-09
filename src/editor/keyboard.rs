@@ -9,8 +9,9 @@ use nih_plug_egui::egui::{
 };
 
 use super::theme::{
-    studio_card, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, BG_CARD_INNER,
-    BG_ELEVATED, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    lerp_color, paint_neon_circle_glow, paint_neon_frame_9slice, studio_card, with_alpha,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, BG_CARD_INNER, BG_ELEVATED,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const QUEUE_CAP: usize = 64;
@@ -561,6 +562,9 @@ pub fn show_midi_and_keyboard_strip(
     kb_state: &mut MiniKeyboardState,
     telemetry: &MidiTelemetrySnapshot,
     text_input_blocked: bool,
+    accent: Color32,
+    secondary: Color32,
+    neon_frame_tex: Option<egui::TextureId>,
     mut emit_audition: impl FnMut(AuditionEvent),
 ) {
     // Poll computer QWERTY piano keys (disabled when file browser / text filter has keyboard focus)
@@ -583,7 +587,9 @@ pub fn show_midi_and_keyboard_strip(
     };
     kb_state.sync_qwerty_slots(down_slots_mask, capture_blocked, 0.84, &mut emit_audition);
 
-    studio_card().show(ui, |ui| {
+    let peak_e = telemetry.peak_l.max(telemetry.peak_r).clamp(0.0, 1.0).sqrt();
+    let card_resp = studio_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         let mut controls_inline = true;
         // Top row: Live MIDI telemetry badges + Breath/Velocity meter + QWERTY / Octave / Latch / Panic controls
         ui.horizontal(|ui| {
@@ -598,12 +604,19 @@ pub fn show_midi_and_keyboard_strip(
             // Activity LED
             let (led_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             let led_col = if any_active {
-                ACCENT_EMERALD
+                accent
             } else {
-                Color32::from_rgb(42, 55, 76)
+                with_alpha(accent, 90)
             };
+            paint_neon_circle_glow(
+                ui.painter(),
+                led_rect.center(),
+                3.6,
+                accent,
+                if any_active { 1.0 } else { 0.25 },
+            );
             ui.painter()
-                .circle_filled(led_rect.center(), 4.2, led_col);
+                .circle_filled(led_rect.center(), 3.6, led_col);
 
             ui.label(
                 RichText::new("LIVE MIDI")
@@ -815,13 +828,13 @@ pub fn show_midi_and_keyboard_strip(
                     && hover_pos.map(|p| wrect.contains(p)).unwrap_or(false);
 
                 let fill = if active_ui {
-                    ACCENT_CYAN
+                    accent
                 } else if active_midi {
                     ACCENT_EMERALD
                 } else if hovered {
-                    Color32::from_rgb(215, 226, 240)
+                    lerp_color(Color32::from_rgb(230, 236, 246), accent, 0.16)
                 } else {
-                    Color32::from_rgb(228, 235, 245)
+                    Color32::from_rgb(235, 239, 246)
                 };
 
                 painter.rect_filled(
@@ -834,6 +847,31 @@ pub fn show_midi_and_keyboard_strip(
                     },
                     fill,
                 );
+                if active_ui || active_midi {
+                    let glow_col = if active_ui { accent } else { ACCENT_EMERALD };
+                    painter.rect_stroke(
+                        wrect.expand(1.5),
+                        CornerRadius {
+                            nw: 2,
+                            ne: 2,
+                            sw: 5,
+                            se: 5,
+                        },
+                        Stroke::new(5.5_f32, with_alpha(glow_col, 75)),
+                        StrokeKind::Outside,
+                    );
+                    painter.rect_stroke(
+                        wrect.shrink(1.0),
+                        CornerRadius {
+                            nw: 1,
+                            ne: 1,
+                            sw: 4,
+                            se: 4,
+                        },
+                        Stroke::new(1.8_f32, with_alpha(Color32::WHITE, 165)),
+                        StrokeKind::Inside,
+                    );
+                }
                 painter.rect_stroke(
                     wrect,
                     CornerRadius {
@@ -842,7 +880,7 @@ pub fn show_midi_and_keyboard_strip(
                         sw: 4,
                         se: 4,
                     },
-                    Stroke::new(1.0_f32, Color32::from_rgb(28, 36, 52)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 46)),
                     StrokeKind::Inside,
                 );
 
@@ -888,13 +926,13 @@ pub fn show_midi_and_keyboard_strip(
                 let hovered = hovered_black == Some(bnote);
 
                 let fill = if active_ui {
-                    ACCENT_AMBER
+                    secondary
                 } else if active_midi {
                     ACCENT_EMERALD
                 } else if hovered {
-                    BG_ELEVATED
+                    lerp_color(BG_ELEVATED, secondary, 0.22)
                 } else {
-                    Color32::from_rgb(18, 23, 34)
+                    Color32::from_rgb(20, 20, 23)
                 };
 
                 painter.rect_filled(
@@ -938,6 +976,14 @@ pub fn show_midi_and_keyboard_strip(
             }
         }
     });
+    paint_neon_frame_9slice(
+        ui.painter(),
+        neon_frame_tex,
+        card_resp.response.rect,
+        11,
+        accent,
+        0.22 + peak_e * 0.55,
+    );
 }
 
 fn draw_inline_meter(ui: &mut Ui, label: &str, norm: f32, text: String, color: Color32) {

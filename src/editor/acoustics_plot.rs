@@ -13,8 +13,9 @@ use nih_plug_egui::egui::{
 };
 
 use super::theme::{
-    studio_card, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_VIOLET,
-    BG_CARD_INNER, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    paint_neon_circle_glow, paint_neon_frame_9slice, paint_neon_polyline, studio_card, with_alpha,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_VIOLET, BG_CARD_INNER,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub const MAX_WIND_PLOT_HARMONICS: usize = 28;
@@ -40,10 +41,39 @@ pub enum WindPlotTab {
     HarmonicsOnly,
 }
 
+/// Active drag target inside the interactive Lab acoustics plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotDragTarget {
+    WindBellCutoff,
+    WindImpedanceCurve,
+    BowedHelmholtz,
+    BowedTopPlate,
+    BowedDipole,
+    BowedBridgeHill,
+    ModalMode(usize),
+    ModalHelmholtz,
+    ModalTopPlate,
+}
+
+/// Real-time physical preset edit emitted when dragging a curve or resonance node in the Lab plot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlotEditAction {
+    SetWindBellCutoffHz(f32),
+    SculptWindImpedance { freq_hz: f32, target_peak_ratio: f32 },
+    SetBowedHelmholtz { freq_hz: f32, q: f32 },
+    SetBowedTopPlateHz(f32),
+    SetBowedDipole { freq_hz: f32, dip_db: f32 },
+    SetBowedBridgeHill { freq_hz: f32, gain_db: f32 },
+    EditModalMode { index: usize, freq_hz: f32, gain: f32 },
+    SetModalHelmholtzHz(f32),
+    SetModalTopPlateHz(f32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AcousticsPlotState {
     pub main_tab: AcousticsMainTab,
     pub wind_tab: WindPlotTab,
+    pub active_drag: Option<PlotDragTarget>,
 }
 
 /// Pre-decimated min/max waveform envelope for a 3D FDTD Vibro-Acoustic `body_ir` (computed once on preset load).
@@ -524,10 +554,14 @@ pub fn show_acoustics_plot_card(
     body_ir: Option<&DecimatedBodyIr>,
     plot_state: &mut AcousticsPlotState,
     card_height: f32,
-) {
+    accent: Color32,
+    neon_frame_tex: Option<egui::TextureId>,
+) -> Option<PlotEditAction> {
     let show_ir_view = body_ir.is_some() && plot_state.main_tab == AcousticsMainTab::BodyIr;
+    let mut edit_action: Option<PlotEditAction> = None;
 
-    studio_card().show(ui, |ui| {
+    let card_resp = studio_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.set_min_height((card_height - 20.0).max(145.0));
 
         ui.horizontal(|ui| {
@@ -621,7 +655,16 @@ pub fn show_acoustics_plot_card(
 
         let plot_h = ui.available_height().max(112.0);
         let plot_w = ui.available_width().max(180.0);
-        let (plot_rect, _) = ui.allocate_exact_size(Vec2::new(plot_w, plot_h), Sense::hover());
+        let (plot_rect, plot_resp) =
+            ui.allocate_exact_size(Vec2::new(plot_w, plot_h), Sense::click_and_drag());
+
+        let pointer_pos = plot_resp.interact_pointer_pos();
+        let hover_pos = plot_resp.hover_pos();
+        let drag_started = plot_resp.drag_started() || plot_resp.clicked();
+        let is_dragging = plot_resp.dragged() || plot_resp.is_pointer_button_down_on();
+        if !is_dragging && !drag_started {
+            plot_state.active_drag = None;
+        }
 
         if !ui.is_rect_visible(plot_rect) {
             return;
@@ -668,7 +711,7 @@ pub fn show_acoustics_plot_card(
                         ],
                         Stroke::new(1.0_f32, BORDER_SUBTLE),
                     );
-                    draw_wind_impedance(
+                    edit_action = draw_wind_impedance(
                         &painter,
                         left_rect.shrink(8.0),
                         *impedance_grid,
@@ -676,6 +719,11 @@ pub fn show_acoustics_plot_card(
                         mode_peaks,
                         *bell_cutoff_hz,
                         *fundamental_hz,
+                        &mut plot_state.active_drag,
+                        hover_pos,
+                        pointer_pos,
+                        drag_started,
+                        is_dragging,
                     );
                     draw_harmonic_bars(
                         &painter,
@@ -685,7 +733,7 @@ pub fn show_acoustics_plot_card(
                     );
                 }
                 WindPlotTab::ImpedanceOnly => {
-                    draw_wind_impedance(
+                    edit_action = draw_wind_impedance(
                         &painter,
                         plot_rect.shrink(8.0),
                         *impedance_grid,
@@ -693,6 +741,11 @@ pub fn show_acoustics_plot_card(
                         mode_peaks,
                         *bell_cutoff_hz,
                         *fundamental_hz,
+                        &mut plot_state.active_drag,
+                        hover_pos,
+                        pointer_pos,
+                        drag_started,
+                        is_dragging,
                     );
                 }
                 WindPlotTab::HarmonicsOnly => {
@@ -717,7 +770,7 @@ pub fn show_acoustics_plot_card(
                 dipole_cancel_hz,
                 dipole_cancel_db,
             } => {
-                draw_bowed_string_spectrum(
+                edit_action = draw_bowed_string_spectrum(
                     &painter,
                     plot_rect.shrink(8.0),
                     *fundamental_hz,
@@ -731,6 +784,11 @@ pub fn show_acoustics_plot_card(
                     *bridge_hill_hz,
                     *dipole_cancel_hz,
                     *dipole_cancel_db,
+                    &mut plot_state.active_drag,
+                    hover_pos,
+                    pointer_pos,
+                    drag_started,
+                    is_dragging,
                 );
             }
             AcousticsPlotData::Modal {
@@ -741,7 +799,7 @@ pub fn show_acoustics_plot_card(
                 quality_q,
                 ..
             } => {
-                draw_modal_spectrum(
+                edit_action = draw_modal_spectrum(
                     &painter,
                     plot_rect.shrink(8.0),
                     modes,
@@ -749,10 +807,26 @@ pub fn show_acoustics_plot_card(
                     *helmholtz_hz,
                     *top_plate_hz,
                     *quality_q,
+                    &mut plot_state.active_drag,
+                    hover_pos,
+                    pointer_pos,
+                    drag_started,
+                    is_dragging,
                 );
             }
         }
     });
+
+    paint_neon_frame_9slice(
+        ui.painter(),
+        neon_frame_tex,
+        card_resp.response.rect,
+        11,
+        accent,
+        0.30,
+    );
+
+    edit_action
 }
 
 fn draw_body_ir_waveform(painter: &egui::Painter, rect: Rect, ir: &DecimatedBodyIr) {
@@ -877,19 +951,24 @@ fn draw_bowed_string_spectrum(
     bridge_hill_hz: Option<f32>,
     dipole_cancel_hz: Option<f32>,
     dipole_cancel_db: f32,
-) {
+    active_drag: &mut Option<PlotDragTarget>,
+    hover_pos: Option<Pos2>,
+    pointer_pos: Option<Pos2>,
+    drag_started: bool,
+    is_dragging: bool,
+) -> Option<PlotEditAction> {
     if rect.width() < 24.0 || rect.height() < 24.0 {
-        return;
+        return None;
     }
 
     painter.text(
         Pos2::new(rect.left(), rect.top()),
         Align2::LEFT_TOP,
         format!(
-            "24 Harmonics · f0={:.1}Hz · β={:.3} ({})",
+            "24 Harmonics · f0={:.1}Hz · β={:.3} ({}) · Drag nodes to sculpt",
             fundamental_hz, bow_beta, regime_label
         ),
-        FontId::new(9.2, FontFamily::Monospace),
+        FontId::new(9.0, FontFamily::Monospace),
         TEXT_MUTED,
     );
 
@@ -906,6 +985,76 @@ fn draw_bowed_string_spectrum(
             .clamp(0.0, 1.0);
         egui::lerp(inner.left()..=inner.right(), t)
     };
+    let unmap_x_freq = |x: f32| -> f32 {
+        let t = ((x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+        (log_min + t * (log_max - log_min)).exp()
+    };
+    let sample_curve_y = |f: f32| -> f32 {
+        let t = ((f.clamp(BOWED_LOG_F_MIN_HZ, BOWED_LOG_F_MAX_HZ).ln() - log_min)
+            / (log_max - log_min))
+            .clamp(0.0, 1.0);
+        let idx = ((t * (SOUNDBOX_CURVE_POINTS - 1) as f32).round() as usize)
+            .min(SOUNDBOX_CURVE_POINTS - 1);
+        inner.bottom() - soundbox_curve_norm[idx].clamp(0.0, 1.0) * (inner.height() * 0.90)
+    };
+
+    // Build draggable handle descriptors for the 4 soundbox resonances
+    let mut handles: Vec<(PlotDragTarget, Pos2, Color32)> = Vec::with_capacity(4);
+    if let Some(fh) = helmholtz_hz.filter(|&f| f >= BOWED_LOG_F_MIN_HZ) {
+        handles.push((PlotDragTarget::BowedHelmholtz, Pos2::new(map_freq_x(fh), sample_curve_y(fh)), ACCENT_VIOLET));
+    }
+    if let Some(ft) = top_plate_hz.filter(|&f| f >= BOWED_LOG_F_MIN_HZ) {
+        handles.push((PlotDragTarget::BowedTopPlate, Pos2::new(map_freq_x(ft), sample_curve_y(ft)), ACCENT_AMBER));
+    }
+    if let Some(fdip) = dipole_cancel_hz.filter(|&f| f >= 120.0) {
+        handles.push((PlotDragTarget::BowedDipole, Pos2::new(map_freq_x(fdip), sample_curve_y(fdip)), ACCENT_ROSE));
+    }
+    if let Some(fbh) = bridge_hill_hz.filter(|&f| f >= 200.0) {
+        handles.push((PlotDragTarget::BowedBridgeHill, Pos2::new(map_freq_x(fbh), sample_curve_y(fbh)), ACCENT_EMERALD));
+    }
+
+    if drag_started {
+        if let Some(p) = pointer_pos {
+            if inner.expand(12.0).contains(p) {
+                let mut best: Option<(PlotDragTarget, f32)> = None;
+                for &(tgt, pos, _) in &handles {
+                    let d = pos.distance(p);
+                    if d <= 22.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best = Some((tgt, d));
+                    }
+                }
+                if let Some((tgt, _)) = best {
+                    *active_drag = Some(tgt);
+                }
+            }
+        }
+    }
+
+    let mut edit_action = None;
+    if is_dragging {
+        if let (Some(tgt), Some(p)) = (*active_drag, pointer_pos) {
+            let y_norm = ((inner.bottom() - p.y) / inner.height().max(1.0)).clamp(0.0, 1.0);
+            let f = unmap_x_freq(p.x);
+            edit_action = match tgt {
+                PlotDragTarget::BowedHelmholtz => Some(PlotEditAction::SetBowedHelmholtz {
+                    freq_hz: f.clamp(45.0, 320.0),
+                    q: (3.0 + y_norm * 18.0).clamp(3.0, 22.0),
+                }),
+                PlotDragTarget::BowedTopPlate => {
+                    Some(PlotEditAction::SetBowedTopPlateHz(f.clamp(90.0, 680.0)))
+                }
+                PlotDragTarget::BowedDipole => Some(PlotEditAction::SetBowedDipole {
+                    freq_hz: f.clamp(220.0, 2400.0),
+                    dip_db: ((1.0 - y_norm) * 14.0).clamp(0.5, 14.0),
+                }),
+                PlotDragTarget::BowedBridgeHill => Some(PlotEditAction::SetBowedBridgeHill {
+                    freq_hz: f.clamp(750.0, 5200.0),
+                    gain_db: (y_norm * 14.0).clamp(0.5, 14.0),
+                }),
+                _ => None,
+            };
+        }
+    }
 
     painter.line_segment(
         [
@@ -929,10 +1078,7 @@ fn draw_bowed_string_spectrum(
             );
         }
     }
-    painter.add(Shape::line(
-        curve_pts,
-        Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 210)),
-    ));
+    paint_neon_polyline(painter, curve_pts, ACCENT_AMBER, 1.8);
 
     // 2. Structural & cavity resonance markers
     if let Some(fh) = helmholtz_hz.filter(|&f| f >= BOWED_LOG_F_MIN_HZ) {
@@ -1011,6 +1157,29 @@ fn draw_bowed_string_spectrum(
         painter.circle_filled(Pos2::new(x, y_rad), if n == 1 { 3.0 } else { 2.2 }, col);
     }
 
+    // Paint draggable neon node handles on the soundbox curve
+    for &(tgt, pos, col) in &handles {
+        let hovered = hover_pos.map(|p| p.distance(pos) <= 14.0).unwrap_or(false);
+        let dragged = *active_drag == Some(tgt);
+        let r = if dragged {
+            6.2
+        } else if hovered {
+            5.4
+        } else {
+            4.2
+        };
+        paint_neon_circle_glow(painter, pos, r, col, if dragged || hovered { 1.1 } else { 0.55 });
+        painter.circle_filled(pos, r, col);
+        painter.circle_stroke(
+            pos,
+            r,
+            Stroke::new(
+                if dragged || hovered { 1.8_f32 } else { 1.1_f32 },
+                Color32::WHITE,
+            ),
+        );
+    }
+
     for (f_lbl, txt) in [
         (65.4, "C2"),
         (200.0, "200Hz"),
@@ -1026,8 +1195,11 @@ fn draw_bowed_string_spectrum(
             TEXT_PRIMARY.gamma_multiply(0.55),
         );
     }
+
+    edit_action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_wind_impedance(
     painter: &egui::Painter,
     rect: Rect,
@@ -1036,9 +1208,14 @@ fn draw_wind_impedance(
     mode_peaks: &[f32],
     bell_cutoff_hz: f32,
     fundamental_hz: f32,
-) {
+    active_drag: &mut Option<PlotDragTarget>,
+    hover_pos: Option<Pos2>,
+    pointer_pos: Option<Pos2>,
+    drag_started: bool,
+    is_dragging: bool,
+) -> Option<PlotEditAction> {
     if rect.width() < 24.0 || rect.height() < 24.0 {
-        return;
+        return None;
     }
     let plot_bottom = rect.bottom() - 13.0;
     let plot_top = rect.top() + 12.0;
@@ -1102,16 +1279,82 @@ fn draw_wind_impedance(
         *slot = z;
     }
 
-    // Bell cutoff vertical marker
-    if bell_cutoff_hz > f_min && bell_cutoff_hz < f_max {
-        let tx = (bell_cutoff_hz - f_min) / (f_max - f_min);
-        let x_cut = egui::lerp(inner.left()..=inner.right(), tx);
-        draw_dashed_vline(painter, x_cut, inner.top(), inner.bottom(), ACCENT_AMBER);
+    // Interactive hit-testing for draggable `f_c` Bell Cutoff handle OR direct impedance curve sculpting
+    let cut_tx = ((bell_cutoff_hz - f_min) / (f_max - f_min).max(1.0)).clamp(0.0, 1.0);
+    let x_cut_handle = egui::lerp(inner.left()..=inner.right(), cut_tx);
+    let cut_handle_pos = Pos2::new(x_cut_handle, inner.top() + 18.0);
+
+    if drag_started {
+        if let Some(p) = pointer_pos {
+            if inner.expand(10.0).contains(p) {
+                if (p.x - x_cut_handle).abs() <= 14.0 {
+                    *active_drag = Some(PlotDragTarget::WindBellCutoff);
+                } else {
+                    *active_drag = Some(PlotDragTarget::WindImpedanceCurve);
+                }
+            }
+        }
+    }
+
+    let mut edit_action = None;
+    if is_dragging {
+        if let (Some(tgt), Some(p)) = (*active_drag, pointer_pos) {
+            let tx = ((p.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+            let f_ptr = f_min + tx * (f_max - f_min);
+            match tgt {
+                PlotDragTarget::WindBellCutoff => {
+                    edit_action = Some(PlotEditAction::SetWindBellCutoffHz(
+                        f_ptr.clamp(380.0, 7500.0),
+                    ));
+                }
+                PlotDragTarget::WindImpedanceCurve => {
+                    let y_norm =
+                        ((inner.bottom() - p.y) / inner.height().max(1.0)).clamp(0.04, 1.15);
+                    edit_action = Some(PlotEditAction::SculptWindImpedance {
+                        freq_hz: f_ptr.clamp(f_min, f_max),
+                        target_peak_ratio: y_norm,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Bell cutoff vertical marker + draggable glowing amber handle
+    if bell_cutoff_hz >= f_min && bell_cutoff_hz <= f_max {
+        let cut_hovered = hover_pos
+            .map(|p| inner.expand(6.0).contains(p) && (p.x - x_cut_handle).abs() <= 14.0)
+            .unwrap_or(false);
+        let cut_dragged = *active_drag == Some(PlotDragTarget::WindBellCutoff);
+        draw_dashed_vline(painter, x_cut_handle, inner.top(), inner.bottom(), ACCENT_AMBER);
+        let hr = if cut_dragged {
+            6.0
+        } else if cut_hovered {
+            5.2
+        } else {
+            4.0
+        };
+        paint_neon_circle_glow(
+            painter,
+            cut_handle_pos,
+            hr,
+            ACCENT_AMBER,
+            if cut_dragged || cut_hovered { 1.1 } else { 0.55 },
+        );
+        painter.circle_filled(cut_handle_pos, hr, ACCENT_AMBER);
+        painter.circle_stroke(
+            cut_handle_pos,
+            hr,
+            Stroke::new(1.4_f32, Color32::WHITE),
+        );
         painter.text(
-            Pos2::new((x_cut + 3.0).min(inner.right() - 28.0), inner.top() + 1.0),
+            Pos2::new(
+                (x_cut_handle + 6.0).min(inner.right() - 48.0),
+                inner.top() + 1.0,
+            ),
             Align2::LEFT_TOP,
             format!("f_c {:.0}Hz", bell_cutoff_hz),
-            FontId::new(9.0, FontFamily::Monospace),
+            FontId::new(8.8, FontFamily::Monospace),
             ACCENT_AMBER,
         );
     }
@@ -1131,7 +1374,7 @@ fn draw_wind_impedance(
             );
         }
     }
-    painter.add(Shape::line(curve_pts, Stroke::new(1.8_f32, ACCENT_CYAN)));
+    paint_neon_polyline(painter, curve_pts, ACCENT_CYAN, 1.8);
 
     // Highlight first 5 resonant mode dots
     for (idx, &mf) in resonant_modes_hz.iter().take(5).enumerate() {
@@ -1152,8 +1395,8 @@ fn draw_wind_impedance(
     painter.text(
         Pos2::new(rect.left(), rect.top()),
         Align2::LEFT_TOP,
-        "|Z_in(f)| / Z_0",
-        FontId::new(9.5, FontFamily::Monospace),
+        "|Z_in(f)| / Z_0 · Drag curve / f_c",
+        FontId::new(9.0, FontFamily::Monospace),
         TEXT_MUTED,
     );
     painter.text(
@@ -1170,6 +1413,8 @@ fn draw_wind_impedance(
         FontId::new(9.0, FontFamily::Monospace),
         TEXT_MUTED,
     );
+
+    edit_action
 }
 
 fn draw_harmonic_bars(
@@ -1244,6 +1489,7 @@ fn draw_harmonic_bars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_modal_spectrum(
     painter: &egui::Painter,
     rect: Rect,
@@ -1252,21 +1498,26 @@ fn draw_modal_spectrum(
     helmholtz_hz: Option<f32>,
     top_plate_hz: Option<f32>,
     quality_q: f32,
-) {
+    active_drag: &mut Option<PlotDragTarget>,
+    hover_pos: Option<Pos2>,
+    pointer_pos: Option<Pos2>,
+    drag_started: bool,
+    is_dragging: bool,
+) -> Option<PlotEditAction> {
     if rect.width() < 24.0 || rect.height() < 24.0 {
-        return;
+        return None;
     }
 
     painter.text(
         Pos2::new(rect.left(), rect.top()),
         Align2::LEFT_TOP,
         format!(
-            "Modes ({}) · f0 = {:.1} Hz · Q = {:.0}",
+            "Modes ({}) · f0 = {:.1} Hz · Q = {:.0} · Drag modes to sculpt",
             modes.len(),
             fundamental_hz,
             quality_q
         ),
-        FontId::new(9.5, FontFamily::Monospace),
+        FontId::new(9.0, FontFamily::Monospace),
         TEXT_MUTED,
     );
 
@@ -1281,6 +1532,73 @@ fn draw_modal_spectrum(
         let t = ((f.clamp(40.0, 14000.0).ln() - log_min) / (log_max - log_min)).clamp(0.0, 1.0);
         egui::lerp(inner.left()..=inner.right(), t)
     };
+    let unmap_x_freq = |x: f32| -> f32 {
+        let t = ((x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+        (log_min + t * (log_max - log_min)).exp()
+    };
+
+    let max_gain = modes.iter().map(|m| m.1).fold(0.05f32, f32::max).max(1.0);
+    let max_decay = modes.iter().map(|m| m.2).fold(0.2f32, f32::max);
+
+    // Hit-test draggable mode stem caps + optional f_H / f_top handles
+    if drag_started {
+        if let Some(p) = pointer_pos {
+            if inner.expand(12.0).contains(p) {
+                let mut best: Option<(PlotDragTarget, f32)> = None;
+                for (idx, &(freq_hz, gain, _)) in modes.iter().enumerate() {
+                    let pos = Pos2::new(
+                        map_freq_x(freq_hz),
+                        inner.bottom() - (gain / max_gain).clamp(0.04, 1.0) * inner.height(),
+                    );
+                    let d = pos.distance(p);
+                    if d <= 18.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best = Some((PlotDragTarget::ModalMode(idx), d));
+                    }
+                }
+                if best.is_none() {
+                    if let Some(fh) = helmholtz_hz.filter(|&f| f > 25.0) {
+                        let d = (p.x - map_freq_x(fh)).abs();
+                        if d <= 12.0 {
+                            best = Some((PlotDragTarget::ModalHelmholtz, d));
+                        }
+                    }
+                }
+                if best.is_none() {
+                    if let Some(ft) = top_plate_hz.filter(|&f| f > 25.0) {
+                        let d = (p.x - map_freq_x(ft)).abs();
+                        if d <= 12.0 {
+                            best = Some((PlotDragTarget::ModalTopPlate, d));
+                        }
+                    }
+                }
+                if let Some((tgt, _)) = best {
+                    *active_drag = Some(tgt);
+                }
+            }
+        }
+    }
+
+    let mut edit_action = None;
+    if is_dragging {
+        if let (Some(tgt), Some(p)) = (*active_drag, pointer_pos) {
+            let f = unmap_x_freq(p.x);
+            let y_norm = ((inner.bottom() - p.y) / inner.height().max(1.0)).clamp(0.03, 1.0);
+            edit_action = match tgt {
+                PlotDragTarget::ModalMode(index) => Some(PlotEditAction::EditModalMode {
+                    index,
+                    freq_hz: f.clamp(45.0, 12_000.0),
+                    gain: (y_norm * max_gain).clamp(0.03, 1.5),
+                }),
+                PlotDragTarget::ModalHelmholtz => {
+                    Some(PlotEditAction::SetModalHelmholtzHz(f.clamp(45.0, 420.0)))
+                }
+                PlotDragTarget::ModalTopPlate => {
+                    Some(PlotEditAction::SetModalTopPlateHz(f.clamp(90.0, 900.0)))
+                }
+                _ => None,
+            };
+        }
+    }
 
     // Baseline
     painter.line_segment(
@@ -1295,8 +1613,9 @@ fn draw_modal_spectrum(
     if let Some(fh) = helmholtz_hz.filter(|&f| f > 25.0) {
         let x = map_freq_x(fh);
         draw_dashed_vline(painter, x, inner.top(), inner.bottom(), ACCENT_VIOLET);
+        painter.circle_filled(Pos2::new(x, inner.top() + 8.0), 3.6, ACCENT_VIOLET);
         painter.text(
-            Pos2::new(x + 3.0, inner.top()),
+            Pos2::new(x + 5.0, inner.top()),
             Align2::LEFT_TOP,
             format!("f_H {:.0}", fh),
             FontId::new(8.5, FontFamily::Monospace),
@@ -1306,8 +1625,9 @@ fn draw_modal_spectrum(
     if let Some(ft) = top_plate_hz.filter(|&f| f > 25.0) {
         let x = map_freq_x(ft);
         draw_dashed_vline(painter, x, inner.top(), inner.bottom(), ACCENT_AMBER);
+        painter.circle_filled(Pos2::new(x, inner.top() + 18.0), 3.6, ACCENT_AMBER);
         painter.text(
-            Pos2::new(x + 3.0, inner.top() + 10.0),
+            Pos2::new(x + 5.0, inner.top() + 10.0),
             Align2::LEFT_TOP,
             format!("f_top {:.0}", ft),
             FontId::new(8.5, FontFamily::Monospace),
@@ -1315,13 +1635,11 @@ fn draw_modal_spectrum(
         );
     }
 
-    let max_gain = modes.iter().map(|m| m.1).fold(0.05f32, f32::max);
-    let max_decay = modes.iter().map(|m| m.2).fold(0.2f32, f32::max);
-
     for (idx, &(freq_hz, gain, decay_sec)) in modes.iter().enumerate() {
         let x = map_freq_x(freq_hz);
         let norm_g = (gain / max_gain).clamp(0.04, 1.0);
         let y = inner.bottom() - norm_g * inner.height();
+        let pos = Pos2::new(x, y);
         let sustain_t = (decay_sec / max_decay).clamp(0.0, 1.0);
         let col = if idx == 0 {
             ACCENT_EMERALD
@@ -1331,11 +1649,33 @@ fn draw_modal_spectrum(
             ACCENT_AMBER
         };
 
+        let hovered = hover_pos.map(|p| p.distance(pos) <= 12.0).unwrap_or(false);
+        let dragged = *active_drag == Some(PlotDragTarget::ModalMode(idx));
+        let r = if dragged {
+            5.8
+        } else if hovered {
+            4.8
+        } else {
+            3.6
+        };
+
         painter.line_segment(
-            [Pos2::new(x, inner.bottom()), Pos2::new(x, y)],
-            Stroke::new(2.2_f32, col),
+            [Pos2::new(x, inner.bottom()), pos],
+            Stroke::new(7.0_f32, with_alpha(col, 32)),
         );
-        painter.circle_filled(Pos2::new(x, y), 3.2, col);
+        painter.line_segment(
+            [Pos2::new(x, inner.bottom()), pos],
+            Stroke::new(if dragged || hovered { 2.8_f32 } else { 2.2_f32 }, col),
+        );
+        if dragged || hovered {
+            paint_neon_circle_glow(painter, pos, r, col, 1.0);
+        }
+        painter.circle_filled(pos, r, col);
+        painter.circle_stroke(
+            pos,
+            r,
+            Stroke::new(if dragged || hovered { 1.5_f32 } else { 0.8_f32 }, with_alpha(Color32::WHITE, 210)),
+        );
     }
 
     for (f_lbl, txt) in [(100.0, "100Hz"), (1000.0, "1kHz"), (10000.0, "10kHz")] {
@@ -1348,6 +1688,8 @@ fn draw_modal_spectrum(
             TEXT_PRIMARY.gamma_multiply(0.55),
         );
     }
+
+    edit_action
 }
 
 fn draw_dashed_vline(painter: &egui::Painter, x: f32, y0: f32, y1: f32, color: Color32) {
