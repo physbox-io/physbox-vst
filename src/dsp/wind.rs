@@ -567,10 +567,11 @@ pub fn solve_playable_wind_voice(
 
     let f_bore1 = bore.resonant_modes_hz[0].max(55.0);
     // Fletcher / Cullen aero-elastic sub-resonant flap-valve transition (`windAcoustics.ts` line 1483):
-    // When lip natural frequency `f_lip << 0.68 * f_bore1` (e.g. a 110 mm Whoopee spout with `f_bore1 ≈ 760 Hz`
-    // played across C1..A4, or pedal lip-buzz below a horn's lowest mode), standing-wave entrainment vanishes
-    // and the valve oscillates autonomously as a Rosenberg relaxation slap-train!
-    let autonomous_flap = if bore.exciter == WindExciter::BrassLip {
+    // Only engage autonomous Rosenberg flap-valve squelch on actual sub-resonant flap-valve presets
+    // (where the preset's own natural `default_embouchure_hz < 0.68 * f_bore1`, e.g. Whoopee Flatulophone),
+    // NOT when playing low/pedal notes on a normal brass cornet/horn!
+    let is_flap_valve_preset = bore.default_embouchure_hz < 0.68 * f_bore1;
+    let autonomous_flap = if bore.exciter == WindExciter::BrassLip && is_flap_valve_preset {
         ((0.68 * f_bore1 - emb_hz) / (0.32 * f_bore1).max(10.0)).clamp(0.0, 1.0)
     } else {
         0.0
@@ -869,7 +870,12 @@ pub struct WindVoice {
     sample_rate: f32,
     phase: f32,
     vib_phase: f32,
+    vib_drift_phase: f32,
     vib_rate_hz: f32,
+    user_vib_rate_hz: f32,
+    sustained_samples: u64,
+    exciter: WindExciter,
+    is_flutter: bool,
     squelch_phase: f32,
     squelch_rate_hz: f32,
     rng_state: u32,
@@ -883,6 +889,7 @@ pub struct WindVoice {
     bell_lp_smoother: OnePoleSmoother,
     noise_gain_smoother: OnePoleSmoother,
     vib_depth_smoother: OnePoleSmoother,
+    vib_macro_smoother: OnePoleSmoother,
     coh_smoother: OnePoleSmoother,
     puff_depth_smoother: OnePoleSmoother,
     squelch_depth_smoother: OnePoleSmoother,
@@ -927,7 +934,12 @@ impl WindVoice {
             sample_rate: sr,
             phase: 0.0,
             vib_phase: (voice_index as f32) * 0.77,
-            vib_rate_hz: 4.85 + (voice_index % 5) as f32 * 0.16,
+            vib_drift_phase: (voice_index as f32) * 0.43,
+            vib_rate_hz: 5.5 * (1.0 + ((voice_index % 5) as f32 - 2.0) * 0.015),
+            user_vib_rate_hz: 5.5 * (1.0 + ((voice_index % 5) as f32 - 2.0) * 0.015),
+            sustained_samples: 0,
+            exciter: WindExciter::Reed,
+            is_flutter: false,
             squelch_phase: (voice_index as f32) * 0.39,
             squelch_rate_hz: 12.0 + (voice_index % 4) as f32 * 1.3,
             rng_state: 0x1357_9BDF_u32
@@ -940,6 +952,7 @@ impl WindVoice {
             bell_lp_smoother: OnePoleSmoother::new(1200.0),
             noise_gain_smoother: OnePoleSmoother::new(0.0),
             vib_depth_smoother: OnePoleSmoother::new(0.0),
+            vib_macro_smoother: OnePoleSmoother::new(0.0),
             coh_smoother: OnePoleSmoother::new(0.0),
             puff_depth_smoother: OnePoleSmoother::new(0.0),
             squelch_depth_smoother: OnePoleSmoother::new(0.0),
@@ -975,12 +988,14 @@ impl WindVoice {
         self.releasing = false;
         self.sustained_by_pedal = false;
         self.age_samples = 0;
+        self.sustained_samples = 0;
         self.prev_osc_sample = 0.0;
         self.pink_lp = 0.0;
         self.chiff_env = 0.0;
         self.amp_smoother.set_immediate(0.0);
         self.noise_gain_smoother.set_immediate(0.0);
         self.vib_depth_smoother.set_immediate(0.0);
+        self.vib_macro_smoother.set_immediate(0.0);
         self.puff_depth_smoother.set_immediate(0.0);
         self.squelch_depth_smoother.set_immediate(0.0);
         self.body_formant.reset();
@@ -1072,10 +1087,16 @@ impl WindVoice {
         self.squelch_depth_smoother
             .set_target(solved.squelch_sweep_hz, 0.020, sr);
 
-        let default_vib_rate = 4.85 + (self.voice_index % 5) as f32 * 0.16;
-        self.vib_rate_hz = solved.flutter_hz.unwrap_or(default_vib_rate);
-        let vib_hz = Self::compute_vibrato_hz(&solved, vibrato_depth_macro);
+        self.exciter = bore.exciter;
+        self.is_flutter = solved.flutter_frac.is_some();
+        if !was_sounding {
+            self.sustained_samples = 0;
+        }
+        self.vib_rate_hz = solved.flutter_hz.unwrap_or(self.user_vib_rate_hz);
+        let vib_hz = Self::compute_vibrato_hz(&solved, bore.exciter, vibrato_depth_macro);
         self.vib_depth_smoother.set_target(vib_hz, 0.035, sr);
+        self.vib_macro_smoother
+            .set_target(vibrato_depth_macro.clamp(0.0, 1.5), 0.035, sr);
 
         // Authentic brass lip attack chiff (suppressed in wet compliant flap-valve mode `coh > 0.2` per `modalAudioWorklet.ts` line 654!)
         if bore.exciter == WindExciter::BrassLip && solved.phase_coherence <= 0.2 {
@@ -1102,18 +1123,40 @@ impl WindVoice {
     }
 
     #[inline]
-    fn compute_vibrato_hz(solved: &SolvedWindVoiceParams, vibrato_depth_macro: f32) -> f32 {
+    pub fn set_vibrato_rate(&mut self, rate_hz: f32) {
+        let base = rate_hz.clamp(0.5, 14.0);
+        let detune = 1.0 + ((self.voice_index % 5) as f32 - 2.0) * 0.015;
+        self.user_vib_rate_hz = base * detune;
+        if !self.is_flutter {
+            self.vib_rate_hz = self.user_vib_rate_hz;
+        }
+    }
+
+    #[inline]
+    fn compute_vibrato_hz(
+        solved: &SolvedWindVoiceParams,
+        exciter: WindExciter,
+        vibrato_depth_macro: f32,
+    ) -> f32 {
         let vm = vibrato_depth_macro.clamp(0.0, 1.5);
         if vm <= 1.0e-5 {
             return 0.0;
         }
         if let Some(flut_frac) = solved.flutter_frac {
-            // Default macro `vibrato_depth = 0.20` delivers 100% authentic Mesh `flutterFrac`,
-            // while `0.0` gives rock-solid concert pitch!
-            let scale = (vm / 0.20).clamp(0.0, 2.0);
+            let scale = (vm / 0.20).clamp(0.0, 3.0);
             solved.pitch_hz * flut_frac * scale
         } else {
-            solved.pitch_hz * (0.0024 + 0.0085 * vm) * (solved.amplitude * 4.0).min(1.0)
+            // Exciter-specific pitch pull:
+            // - FluteJet: diaphragm air-speed vibrato is mostly AM/brightness with subtler pitch (±19 cents @ 100%)
+            // - Reed: jaw/embouchure + breath pressure (±36 cents @ 100%)
+            // - BrassLip: lip-tension + air-column pull (±42 cents @ 100%)
+            let max_frac = match exciter {
+                WindExciter::FluteJet => 0.011,
+                WindExciter::Reed => 0.021,
+                WindExciter::BrassLip => 0.024,
+            };
+            let frac = max_frac * vm.powf(1.25);
+            solved.pitch_hz * frac * (solved.amplitude * 4.0).min(1.0)
         }
     }
 
@@ -1194,10 +1237,13 @@ impl WindVoice {
                 self.squelch_depth_smoother
                     .set_target(solved.squelch_sweep_hz, 0.020, sr);
 
-                let default_vib_rate = 4.85 + (self.voice_index % 5) as f32 * 0.16;
-                self.vib_rate_hz = solved.flutter_hz.unwrap_or(default_vib_rate);
-                let vib_hz = Self::compute_vibrato_hz(&solved, vibrato_depth_macro);
+                self.exciter = bore.exciter;
+                self.is_flutter = solved.flutter_frac.is_some();
+                self.vib_rate_hz = solved.flutter_hz.unwrap_or(self.user_vib_rate_hz);
+                let vib_hz = Self::compute_vibrato_hz(&solved, bore.exciter, vibrato_depth_macro);
                 self.vib_depth_smoother.set_target(vib_hz, 0.035, sr);
+                self.vib_macro_smoother
+                    .set_target(vibrato_depth_macro.clamp(0.0, 1.5), 0.035, sr);
             } else {
                 self.amp_smoother.set_target(0.0, 0.012, sr);
                 self.noise_gain_smoother.set_target(0.0, 0.010, sr);
@@ -1255,6 +1301,7 @@ impl WindVoice {
         }
 
         self.age_samples = self.age_samples.wrapping_add(1);
+        self.sustained_samples = self.sustained_samples.wrapping_add(1);
         let sr = self.sample_rate;
 
         let base_freq = self.freq_smoother.next_sample();
@@ -1263,6 +1310,7 @@ impl WindVoice {
         let bell_lp_hz = self.bell_lp_smoother.next_sample();
         let noise_gain = self.noise_gain_smoother.next_sample();
         let vib_depth_hz = self.vib_depth_smoother.next_sample();
+        let vib_macro = self.vib_macro_smoother.next_sample();
         let coh = self.coh_smoother.next_sample().clamp(0.0, 1.0);
         let puff_depth = self.puff_depth_smoother.next_sample();
         let squelch_depth_hz = self.squelch_depth_smoother.next_sample();
@@ -1277,13 +1325,43 @@ impl WindVoice {
             return (0.0, 0.0, 0.0, 0.0);
         }
 
-        // Vibrato / lip-flutter LFO + cross-modulated triangle `squelchOsc` (`modalAudioWorklet.ts` lines 412-423)
-        self.vib_phase += self.vib_rate_hz / sr;
+        // Physical diaphragm + embouchure vibrato with natural onset bloom and slow organic performer drift
+        let vib_bloom = if self.is_flutter {
+            1.0
+        } else {
+            let sus_sec = (self.sustained_samples as f32) / sr;
+            if sus_sec >= 0.055 {
+                ((sus_sec - 0.055) / 0.180).min(1.0)
+            } else {
+                0.0
+            }
+        };
+        let drift_rate = 0.72 + (self.voice_index % 4) as f32 * 0.19;
+        self.vib_drift_phase += drift_rate / sr;
+        if self.vib_drift_phase >= 1.0 {
+            self.vib_drift_phase -= 1.0;
+        }
+        let drift = (TAU * self.vib_drift_phase).sin();
+        let inst_vib_rate = self.vib_rate_hz * (1.0 + 0.045 * drift);
+        self.vib_phase += inst_vib_rate / sr;
         if self.vib_phase >= 1.0 {
             self.vib_phase -= 1.0;
         }
-        let vib_sin = (TAU * self.vib_phase).sin();
-        let vib_hz = vib_sin * vib_depth_hz;
+        let vib_sin = (TAU * self.vib_phase).sin() * (1.0 + 0.09 * drift);
+        let vib_amount = (vib_macro * vib_bloom).clamp(0.0, 1.5);
+        let vib_hz = vib_sin * vib_depth_hz * vib_bloom;
+
+        // Coupled diaphragm breath-pressure modulation per wind exciter:
+        // (amp_mod, drive_mod, bell_lp_mod, noise_mod)
+        let (am_k, drv_k, lp_k, nz_k) = match self.exciter {
+            WindExciter::FluteJet => (0.24, 0.28, 0.18, 0.40),
+            WindExciter::Reed => (0.14, 0.30, 0.16, 0.22),
+            WindExciter::BrassLip => (0.16, 0.26, 0.24, 0.20),
+        };
+        let breath_am = (1.0 + am_k * vib_amount * vib_sin).clamp(0.45, 1.55);
+        let eff_drive = drive * (1.0 + drv_k * vib_amount * vib_sin).clamp(0.55, 1.65);
+        let eff_bell_lp = (bell_lp_hz * (1.0 + lp_k * vib_amount * vib_sin)).clamp(140.0, sr * 0.44);
+        let eff_noise_gain = noise_gain * (1.0 + nz_k * vib_amount * vib_sin).clamp(0.40, 1.85);
 
         let inst_squelch_rate = (self.squelch_rate_hz + 3.8 * vib_sin).max(0.5);
         self.squelch_phase += inst_squelch_rate / sr;
@@ -1293,10 +1371,10 @@ impl WindVoice {
         let squelch_tri = 1.0 - 4.0 * (self.squelch_phase - 0.5).abs();
         let squelch_mod_hz = squelch_tri * squelch_depth_hz;
 
-        // Refresh biquad coefficients every 16 samples (~3 kHz control rate) for smooth Risset bloom & squelch sweep
+        // Refresh biquad coefficients every 16 samples (~3 kHz control rate) for smooth Risset bloom, vibrato bell sweep & squelch
         self.ctrl_counter = self.ctrl_counter.wrapping_add(1);
         if (self.ctrl_counter & 15) == 0 {
-            self.update_filter_coeffs(bell_lp_hz, base_freq, squelch_mod_hz, coh);
+            self.update_filter_coeffs(eff_bell_lp, base_freq, squelch_mod_hz, coh);
             for h in 0..self.active_harmonics {
                 self.harmonic_weights[h] +=
                     0.18 * (self.harmonic_target[h] - self.harmonic_weights[h]);
@@ -1379,8 +1457,8 @@ impl WindVoice {
             0.0
         };
 
-        // 2x midpoint-smoothed `tanh(1.35 * x) / tanh(1.35)` waveshaper
-        let driven_cur = norm_osc * drive;
+        // 2x midpoint-smoothed `tanh(1.35 * x) / tanh(1.35)` waveshaper (modulated by diaphragm breath drive)
+        let driven_cur = norm_osc * eff_drive;
         let driven_mid = 0.5 * (driven_cur + self.prev_osc_sample);
         self.prev_osc_sample = driven_cur;
         let shaped = if inst_freq > sr * 0.16 {
@@ -1391,11 +1469,11 @@ impl WindVoice {
             0.5 * (Self::soft_saturate(driven_mid) + Self::soft_saturate(driven_cur))
         };
 
-        // Body formant -> 24 dB/oct dual-stage bell radiation lowpass
+        // Body formant -> 24 dB/oct dual-stage bell radiation lowpass + diaphragm amplitude swell
         let body = self.body_formant.process(shaped);
         let bell1 = self.bell_lowpass_1.process(body);
         let bell2 = self.bell_lowpass_2.process(bell1);
-        let tonal_out = bell2 * amp;
+        let tonal_out = bell2 * amp * breath_am;
 
         // Per-cycle air-puff rectifier (`buildPuffGateCurve`: `x > 0.30 ? ((x - 0.30)/0.70)^1.35 : 0`)
         let puff_rect = if puff_depth > 1.0e-6 && norm_osc > 0.30 {
@@ -1414,7 +1492,7 @@ impl WindVoice {
         self.chiff_env = flush_denormal(self.chiff_env * self.chiff_decay_coeff);
         let filtered_noise = self.noise_bandpass.process(self.pink_lp);
         let breath_turbulence =
-            filtered_noise * (noise_gain + puff_depth * puff_rect + self.chiff_env);
+            filtered_noise * (eff_noise_gain + puff_depth * puff_rect + self.chiff_env);
 
         if self.use_body_ir {
             // `NativeWindV18` lines 684-687: `dryBoreGain = 0.82, wetBodyIrGain = 0.55`

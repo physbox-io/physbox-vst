@@ -396,7 +396,9 @@ pub struct BowedVoice {
     // 3-Ribbon Helmholtz stick-slip oscillators (`0`, `-3.6 cents`, `+4.1 cents`)
     phases: [f32; 3],
     vib_phase: f32,
+    vib_drift_phase: f32,
     vib_rate_hz: f32,
+    last_vib_wave: f32,
 
     // Stochastic rosin flyback jitter & horsehair whisper state
     rng_state: u32,
@@ -445,7 +447,9 @@ impl BowedVoice {
             sustained_samples: 0,
             phases: [0.0, 0.31, 0.67],
             vib_phase: (voice_index as f32) * 0.43,
+            vib_drift_phase: (voice_index as f32) * 0.29,
             vib_rate_hz: 5.18 + (voice_index % 4) as f32 * 0.11,
+            last_vib_wave: 0.0,
             rng_state: 0x9E37_79B9_u32
                 .wrapping_add((voice_index as u32).wrapping_mul(0x85EB_CA6B))
                 .wrapping_add(0x27D4_EB2F),
@@ -669,8 +673,12 @@ impl BowedVoice {
                 } else {
                     0.0
                 };
-                let vib_scale = (self.cached_vib_macro / 0.20).clamp(0.0, 2.4);
-                let vib_hz = solved.pitch_hz * 0.0052 * vib_bloom * vib_scale;
+                let vm = self.cached_vib_macro.clamp(0.0, 1.5);
+                let vib_hz = if vm <= 1.0e-5 {
+                    0.0
+                } else {
+                    solved.pitch_hz * 0.028 * vm.powf(1.2) * vib_bloom
+                };
                 self.vib_depth_smoother.set_target(vib_hz, 0.035, sr);
             } else {
                 // Bow stopped (`v_bow < 0.008` via CC2/CC11) -> sympathetic 115 ms open-string ring
@@ -679,6 +687,13 @@ impl BowedVoice {
                 self.vib_depth_smoother.set_target(0.0, 0.040, sr);
             }
         }
+    }
+
+    #[inline]
+    pub fn set_vibrato_rate(&mut self, rate_hz: f32) {
+        let base = rate_hz.clamp(0.5, 14.0);
+        let detune = 1.0 + ((self.voice_index % 5) as f32 - 2.0) * 0.015;
+        self.vib_rate_hz = base * detune;
     }
 
     #[inline]
@@ -715,7 +730,15 @@ impl BowedVoice {
 
         self.ctrl_counter = self.ctrl_counter.wrapping_add(1);
         if (self.ctrl_counter & 15) == 0 {
-            self.update_filter_coeffs(lp_hz);
+            let vib_norm = if base_freq > 1.0 {
+                (vib_depth_hz / (base_freq * 0.028)).clamp(0.0, 1.5)
+            } else {
+                0.0
+            };
+            // Finger-pad roll subtly modulates upper-partial viscoelastic sheen cutoff
+            let eff_lp = (lp_hz * (1.0 + 0.16 * vib_norm * self.last_vib_wave))
+                .clamp(550.0, sr * 0.44);
+            self.update_filter_coeffs(eff_lp);
             for h in 0..MAX_BOWED_HARMONICS {
                 self.harmonic_weights[h] +=
                     0.20 * (self.harmonic_target[h] - self.harmonic_weights[h]);
@@ -728,9 +751,13 @@ impl BowedVoice {
                 } else {
                     0.0
                 };
-                let vib_scale = (self.cached_vib_macro / 0.20).clamp(0.0, 2.4);
-                self.vib_depth_smoother
-                    .set_target(base_freq * 0.0052 * vib_bloom * vib_scale, 0.035, sr);
+                let vm = self.cached_vib_macro.clamp(0.0, 1.5);
+                let vib_hz = if vm <= 1.0e-5 {
+                    0.0
+                } else {
+                    base_freq * 0.028 * vm.powf(1.2) * vib_bloom
+                };
+                self.vib_depth_smoother.set_target(vib_hz, 0.035, sr);
             }
         }
 
@@ -746,12 +773,23 @@ impl BowedVoice {
         let j1_cents = (self.jitter_lp1.process(self.pink_lp) * 14.0).clamp(-4.8, 4.8);
         let j2_cents = (self.jitter_bp2.process(self.pink_lp) * 32.0).clamp(-4.8, 4.8);
 
-        // Left-hand vibrato LFO
-        self.vib_phase += self.vib_rate_hz / sr;
+        // Left-hand finger-roll vibrato: organic performer drift + slightly downward-biased roll contour
+        let drift_rate = 0.65 + (self.voice_index % 4) as f32 * 0.17;
+        self.vib_drift_phase += drift_rate / sr;
+        if self.vib_drift_phase >= 1.0 {
+            self.vib_drift_phase -= 1.0;
+        }
+        let drift = (TAU * self.vib_drift_phase).sin();
+        let inst_vib_rate = self.vib_rate_hz * (1.0 + 0.05 * drift);
+        self.vib_phase += inst_vib_rate / sr;
         if self.vib_phase >= 1.0 {
             self.vib_phase -= 1.0;
         }
-        let vib_hz = (TAU * self.vib_phase).sin() * vib_depth_hz;
+        let phi = TAU * self.vib_phase;
+        // Finger rolls slightly further back (flat) than forward (sharp) on the fingerboard
+        let vib_wave = (phi.sin() - 0.12 * (1.0 - (2.0 * phi).cos())) * (1.0 + 0.10 * drift);
+        self.last_vib_wave = vib_wave;
+        let vib_hz = vib_wave * vib_depth_hz;
         let center_freq = (base_freq + vib_hz).clamp(18.0, sr * 0.475);
 
         // Fast exact-enough cents -> ratio (`2^(c / 1200) ≈ 1 + 0.00057762265 * c` for |c| < 10 cents, error < 1e-6!)
@@ -830,12 +868,19 @@ impl BowedVoice {
         self.chiff_boost = flush_denormal(self.chiff_boost * self.chiff_decay);
         let rosin = self.rosin_filter.process(self.pink_lp) * (rosin_env + self.chiff_boost);
 
+        let vib_norm = if base_freq > 1.0 {
+            (vib_depth_hz / (base_freq * 0.028)).clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        let eff_amp = voice_amp * (1.0 + 0.09 * vib_norm * vib_wave).clamp(0.70, 1.30);
+
         if self.use_body_ir {
             // Exact `NativeBowedV7` routing (`wetBodyGain = 2.35`, `dryWireGain = 0.24`, `rosin -> bowLowpass + bodyConvolver`)
             let dry_in = 0.24 * ensemble + rosin;
             let send_in = ensemble + rosin;
-            let dry_mono = flush_denormal(self.bow_lp_dry.process(dry_in) * voice_amp);
-            let send_mono = flush_denormal(self.bow_lp_send.process(send_in) * (voice_amp * 2.35));
+            let dry_mono = flush_denormal(self.bow_lp_dry.process(dry_in) * eff_amp);
+            let send_mono = flush_denormal(self.bow_lp_send.process(send_in) * (eff_amp * 2.35));
             (
                 dry_mono * self.pan_l,
                 dry_mono * self.pan_r,
@@ -845,7 +890,7 @@ impl BowedVoice {
         } else {
             // Analytical 3D soundbox fallback (`dryWireGain = 0.88` on `harmonic_weights`, zero IR send)
             let dry_in = 0.88 * ensemble + rosin;
-            let dry_mono = flush_denormal(self.bow_lp_dry.process(dry_in) * voice_amp);
+            let dry_mono = flush_denormal(self.bow_lp_dry.process(dry_in) * eff_amp);
             (dry_mono * self.pan_l, dry_mono * self.pan_r, 0.0, 0.0)
         }
     }

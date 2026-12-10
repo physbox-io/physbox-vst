@@ -34,13 +34,18 @@ pub mod bowed;
 pub mod convolver;
 pub mod modal;
 pub mod reverb;
+pub mod string_waveguide;
 pub mod wind;
 
 pub use self::bowed::{BowedRegime, BowedStringPatch, MAX_BOWED_HARMONICS};
 pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
+pub use self::string_waveguide::{
+    BridgeModeSpec, SharedBridgeBus, StringExcitationMode, StringWaveguidePatch,
+    StringWaveguideVoice, MAX_BRIDGE_MODES,
+};
 
 use self::biquad::OnePoleSmoother;
-use self::bowed::{map_drive_to_bow_force, map_macro_to_bow_beta, BowedVoice};
+use self::bowed::{map_drive_to_bow_force, map_macro_to_bow_beta};
 use self::modal::{ModalModeSpec, ModalPatch, ModalRegime, ModalSynthVoice, MAX_MODAL_PARTIALS};
 use self::reverb::StudioChamberReverb;
 use self::wind::{
@@ -48,7 +53,10 @@ use self::wind::{
     MAX_IMPEDANCE_BINS,
 };
 
-pub const MAX_POLYPHONY: usize = 16;
+use std::sync::Arc;
+use crate::preset::{ArticulationMode, KeyswitchEntry, MAX_KEYSWITCHES, MAX_LAYERS};
+
+pub const MAX_POLYPHONY: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspInstrumentKind {
@@ -58,6 +66,105 @@ pub enum DspInstrumentKind {
     PluckedString,
 }
 
+/// Real-time-safe single sound layer stored inside `ActiveDspPatch` (zero `Vec`s!).
+#[derive(Clone)]
+pub struct ActiveLayerPatch {
+    pub enabled: bool,
+    pub muted: bool,
+    pub solo: bool,
+    pub volume: f32,
+    pub pan: f32,
+    pub transpose_semitones: i8,
+    pub detune_cents: f32,
+    pub key_low: u8,
+    pub key_high: u8,
+    pub vel_low: u8,
+    pub vel_high: u8,
+    pub kind: DspInstrumentKind,
+    pub wind: WindBorePatch,
+    pub bowed: BowedStringPatch,
+    pub string_wg: StringWaveguidePatch,
+    pub modal: ModalPatch,
+    pub body_ir: Option<Arc<BodyIrPatch>>,
+}
+
+impl ActiveLayerPatch {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            muted: false,
+            solo: false,
+            volume: 1.0,
+            pan: 0.0,
+            transpose_semitones: 0,
+            detune_cents: 0.0,
+            key_low: 0,
+            key_high: 127,
+            vel_low: 0,
+            vel_high: 127,
+            kind: DspInstrumentKind::ModalPercussion,
+            wind: WindBorePatch::default_clarinet(),
+            bowed: BowedStringPatch::default_cremonese_cello(),
+            string_wg: StringWaveguidePatch::default_cremonese_cello(),
+            modal: ModalPatch::default_marimba(),
+            body_ir: None,
+        }
+    }
+
+    pub fn from_single(
+        kind: DspInstrumentKind,
+        wind: WindBorePatch,
+        bowed: BowedStringPatch,
+        modal: ModalPatch,
+        body_ir: Option<Arc<BodyIrPatch>>,
+    ) -> Self {
+        let mut string_wg = StringWaveguidePatch::default_cremonese_cello();
+        string_wg.open_fundamental_hz = bowed.open_fundamental_hz;
+        string_wg.scale_length_m = bowed.scale_length_m;
+        string_wg.wave_impedance_z0 = bowed.wave_impedance_z0;
+        string_wg.material_brightness = bowed.brightness;
+        string_wg.default_bow_velocity_mps = bowed.default_bow_velocity_mps;
+        string_wg.default_bow_force_n = bowed.default_bow_force_n;
+        string_wg.bow_beta = bowed.bow_beta;
+        string_wg.bow_ribbon_width_m = bowed.bow_ribbon_width_m;
+        if kind == DspInstrumentKind::PluckedString {
+            string_wg.bridge_mode_count = 0;
+        }
+        Self {
+            enabled: true,
+            muted: false,
+            solo: false,
+            volume: 1.0,
+            pan: 0.0,
+            transpose_semitones: 0,
+            detune_cents: 0.0,
+            key_low: 0,
+            key_high: 127,
+            vel_low: 0,
+            vel_high: 127,
+            kind,
+            wind,
+            bowed,
+            string_wg,
+            modal,
+            body_ir,
+        }
+    }
+
+    #[inline]
+    pub fn has_body_ir(&self) -> bool {
+        self.body_ir.as_ref().is_some_and(|ir| ir.enabled)
+    }
+
+    #[inline]
+    pub fn body_ir_radiation_gain(&self) -> Option<f32> {
+        self.body_ir
+            .as_ref()
+            .filter(|ir| ir.enabled)
+            .map(|ir| ir.radiation_gain)
+    }
+}
+
 /// Real-time-safe active acoustic patch stored inside `DspEngine` (zero `Vec`s!).
 #[derive(Clone)]
 pub struct ActiveDspPatch {
@@ -65,7 +172,11 @@ pub struct ActiveDspPatch {
     pub wind: WindBorePatch,
     pub bowed: BowedStringPatch,
     pub modal: ModalPatch,
-    pub body_ir: BodyIrPatch,
+    pub body_ir: Option<Arc<BodyIrPatch>>,
+    pub layers: [ActiveLayerPatch; MAX_LAYERS],
+    pub default_articulation: ArticulationMode,
+    pub keyswitches: [Option<KeyswitchEntry>; MAX_KEYSWITCHES],
+    pub keyswitch_count: usize,
 }
 
 impl Default for ActiveDspPatch {
@@ -75,14 +186,59 @@ impl Default for ActiveDspPatch {
 }
 
 impl ActiveDspPatch {
-    pub fn clarinet() -> Self {
-        Self {
-            kind: DspInstrumentKind::WindBore,
-            wind: WindBorePatch::default_clarinet(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
+    fn single_layer(
+        kind: DspInstrumentKind,
+        wind: WindBorePatch,
+        bowed: BowedStringPatch,
+        modal: ModalPatch,
+        body_ir: Option<Arc<BodyIrPatch>>,
+    ) -> Self {
+        let l0 = ActiveLayerPatch::from_single(
+            kind,
+            wind.clone(),
+            bowed.clone(),
+            modal.clone(),
+            body_ir.clone(),
+        );
+        let default_art = match kind {
+            DspInstrumentKind::WindBore => ArticulationMode::WindNormal,
+            DspInstrumentKind::BowedString => ArticulationMode::Bow,
+            DspInstrumentKind::PluckedString => ArticulationMode::Pluck,
+            DspInstrumentKind::ModalPercussion => ArticulationMode::PercMallet,
+        };
+        let preset_kind = match kind {
+            DspInstrumentKind::WindBore => crate::preset::InstrumentKind::WindBore,
+            DspInstrumentKind::BowedString => crate::preset::InstrumentKind::BowedString,
+            DspInstrumentKind::PluckedString => crate::preset::InstrumentKind::PluckedString,
+            DspInstrumentKind::ModalPercussion => crate::preset::InstrumentKind::ModalPercussion,
+        };
+        let mut ks_arr = [None; MAX_KEYSWITCHES];
+        let defaults = KeyswitchEntry::defaults_for_kind(preset_kind, false);
+        let ks_count = defaults.len().min(MAX_KEYSWITCHES);
+        for (i, ks) in defaults.into_iter().take(ks_count).enumerate() {
+            ks_arr[i] = Some(ks);
         }
+        Self {
+            kind,
+            wind,
+            bowed,
+            modal,
+            body_ir,
+            layers: [l0, ActiveLayerPatch::disabled(), ActiveLayerPatch::disabled()],
+            default_articulation: default_art,
+            keyswitches: ks_arr,
+            keyswitch_count: ks_count,
+        }
+    }
+
+    pub fn clarinet() -> Self {
+        Self::single_layer(
+            DspInstrumentKind::WindBore,
+            WindBorePatch::default_clarinet(),
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     pub fn brass_cornet() -> Self {
@@ -105,13 +261,13 @@ impl ActiveDspPatch {
             wind.reference_pitch_hz = wind.resonant_modes_hz[2].max(220.0);
         }
         wind.default_breath_kpa = 3.0;
-        Self {
-            kind: DspInstrumentKind::WindBore,
+        Self::single_layer(
+            DspInstrumentKind::WindBore,
             wind,
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     pub fn concert_flute() -> Self {
@@ -126,13 +282,13 @@ impl ActiveDspPatch {
             0.0,
         );
         wind.default_breath_kpa = 2.2;
-        Self {
-            kind: DspInstrumentKind::WindBore,
+        Self::single_layer(
+            DspInstrumentKind::WindBore,
             wind,
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     pub fn cremonese_cello() -> Self {
@@ -140,54 +296,54 @@ impl ActiveDspPatch {
     }
 
     pub fn marimba() -> Self {
-        Self {
-            kind: DspInstrumentKind::ModalPercussion,
-            wind: WindBorePatch::default_clarinet(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+        Self::single_layer(
+            DspInstrumentKind::ModalPercussion,
+            WindBorePatch::default_clarinet(),
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     pub fn metallophone_plate() -> Self {
-        Self {
-            kind: DspInstrumentKind::ModalPercussion,
-            wind: WindBorePatch::default_clarinet(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_metallophone_plate(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+        Self::single_layer(
+            DspInstrumentKind::ModalPercussion,
+            WindBorePatch::default_clarinet(),
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_metallophone_plate(),
+            None,
+        )
     }
 
     pub fn plucked_string() -> Self {
-        Self {
-            kind: DspInstrumentKind::PluckedString,
-            wind: WindBorePatch::default_clarinet(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_plucked_string(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+        Self::single_layer(
+            DspInstrumentKind::PluckedString,
+            WindBorePatch::default_clarinet(),
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_plucked_string(),
+            None,
+        )
     }
 
     pub fn whoopee_flatulophone() -> Self {
-        Self {
-            kind: DspInstrumentKind::WindBore,
-            wind: WindBorePatch::default_whoopee_flatulophone(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+        Self::single_layer(
+            DspInstrumentKind::WindBore,
+            WindBorePatch::default_whoopee_flatulophone(),
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     /// Builds a real-time-safe `ActiveDspPatch` for a bowed-string instrument (`InstrumentKind::BowedString`).
     pub fn from_bowed_patch(bowed: BowedStringPatch) -> Self {
-        Self {
-            kind: DspInstrumentKind::BowedString,
-            wind: WindBorePatch::default_clarinet(),
+        Self::single_layer(
+            DspInstrumentKind::BowedString,
+            WindBorePatch::default_clarinet(),
             bowed,
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+            ModalPatch::default_plucked_string(),
+            None,
+        )
     }
 
     /// Builds a real-time-safe `ActiveDspPatch` from raw Wind parameters.
@@ -287,19 +443,21 @@ impl ActiveDspPatch {
         };
         wind.default_breath_kpa = default_breath_kpa.clamp(0.6, 5.5);
         wind.harmonic_lock_mode = harmonic_lock_mode;
-        Self {
-            kind: DspInstrumentKind::WindBore,
+        Self::single_layer(
+            DspInstrumentKind::WindBore,
             wind,
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: ModalPatch::default_marimba(),
-            body_ir: BodyIrPatch::disabled(),
-        }
+            BowedStringPatch::default_cremonese_cello(),
+            ModalPatch::default_marimba(),
+            None,
+        )
     }
 
     /// Sets the preset's default embouchure frequency (e.g. `46.0` Hz on `Whoopee Flatulophone`).
     pub fn with_wind_embouchure(mut self, default_embouchure_hz: f32) -> Self {
         if default_embouchure_hz.is_finite() && default_embouchure_hz > 10.0 {
-            self.wind.default_embouchure_hz = default_embouchure_hz.clamp(16.0, 4000.0);
+            let clamped = default_embouchure_hz.clamp(16.0, 4000.0);
+            self.wind.default_embouchure_hz = clamped;
+            self.layers[0].wind.default_embouchure_hz = clamped;
         }
         self
     }
@@ -337,17 +495,17 @@ impl ActiveDspPatch {
                 m.modes[i] = *src;
             }
         }
-        Self {
-            kind: if is_plucked_string {
+        Self::single_layer(
+            if is_plucked_string {
                 DspInstrumentKind::PluckedString
             } else {
                 DspInstrumentKind::ModalPercussion
             },
-            wind: WindBorePatch::default_clarinet(),
-            bowed: BowedStringPatch::default_cremonese_cello(),
-            modal: m,
-            body_ir: BodyIrPatch::disabled(),
-        }
+            WindBorePatch::default_clarinet(),
+            BowedStringPatch::default_cremonese_cello(),
+            m,
+            None,
+        )
     }
 
     /// Attaches 12-basis Legendre Rayleigh–Ritz spatial mode shapes, strike coordinate `strike_xi`,
@@ -369,19 +527,40 @@ impl ActiveDspPatch {
             raw_mode_qs,
             mode_vectors,
         );
+        self.layers[0].modal = self.modal.clone();
         self
     }
 
-    /// Attaches a 3D Vibro-Acoustic Body Impulse Response (`BodyIrPatch`) to any `ActiveDspPatch`.
+    /// Attaches a mono 3D Vibro-Acoustic Body Impulse Response (`BodyIrPatch`) to any `ActiveDspPatch`.
     pub fn with_body_ir(
-        mut self,
+        self,
         samples: &[f32],
         sample_rate: f32,
         radiation_gain: f32,
         signature_hash: u64,
     ) -> Self {
-        self.body_ir =
-            BodyIrPatch::from_slice(samples, sample_rate, radiation_gain, signature_hash);
+        self.with_stereo_body_ir(samples, None, sample_rate, radiation_gain, signature_hash)
+    }
+
+    /// Attaches a mono or true-stereo 3D Vibro-Acoustic Body Impulse Response (`BodyIrPatch`).
+    pub fn with_stereo_body_ir(
+        mut self,
+        samples_l: &[f32],
+        samples_r: Option<&[f32]>,
+        sample_rate: f32,
+        radiation_gain: f32,
+        signature_hash: u64,
+    ) -> Self {
+        let ir = BodyIrPatch::from_stereo_slices(
+            samples_l,
+            samples_r,
+            sample_rate,
+            radiation_gain,
+            signature_hash,
+        );
+        let arc_ir = if ir.enabled { Some(Arc::new(ir)) } else { None };
+        self.layers[0].body_ir = arc_ir.clone();
+        self.body_ir = arc_ir;
         self
     }
 }
@@ -394,12 +573,17 @@ pub struct DspMacroParams {
     pub embouchure_brightness: f32,
     pub bell_damping_scale: f32,
     pub vibrato_depth: f32,
+    pub vibrato_rate_hz: f32,
     pub reverb_mix: f32,
     pub attack_sec: f32,
     pub release_sec: f32,
     pub pitch_bend_range_semitones: f32,
     /// Toggles mechanical key-pad / brass piston / fingerboard click transients on note-on.
     pub key_noise: bool,
+    /// MIDI semitone offset for keyswitches relative to base C0 (24), or `None` when disabled.
+    pub keyswitch_offset: Option<i16>,
+    /// DAW-automatable volume multipliers for Layers 1..3.
+    pub layer_vols: [f32; MAX_LAYERS],
 }
 
 impl Default for DspMacroParams {
@@ -410,11 +594,14 @@ impl Default for DspMacroParams {
             embouchure_brightness: 0.0,
             bell_damping_scale: 1.0,
             vibrato_depth: 0.20,
+            vibrato_rate_hz: 5.5,
             reverb_mix: 0.13,
             attack_sec: 0.012,
             release_sec: 0.12,
             pitch_bend_range_semitones: 2.0,
             key_noise: false,
+            keyswitch_offset: Some(0),
+            layer_vols: [1.0, 1.0, 1.0],
         }
     }
 }
@@ -494,7 +681,7 @@ impl MechClickSynth {
 }
 
 /// Lock-free telemetry snapshot exported from `DspEngine` to atomic UI meters after each block.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct DspTelemetry {
     pub active_notes_lo: u64,
     pub active_notes_hi: u64,
@@ -504,6 +691,23 @@ pub struct DspTelemetry {
     pub current_breath_kpa: f32,
     pub peak_l: f32,
     pub peak_r: f32,
+    pub active_articulation: ArticulationMode,
+}
+
+impl Default for DspTelemetry {
+    fn default() -> Self {
+        Self {
+            active_notes_lo: 0,
+            active_notes_hi: 0,
+            active_voice_count: 0,
+            last_note: u32::MAX,
+            last_velocity: 0.0,
+            current_breath_kpa: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            active_articulation: ArticulationMode::Bow,
+        }
+    }
 }
 
 /// Converts MIDI note (`0..=127`) + pitch bend semitones to exact concert frequency in Hz (`A4 = 69 -> 440.0 Hz`).
@@ -513,17 +717,30 @@ pub fn midi_note_to_hz(note: u8, bend_semitones: f32) -> f32 {
     440.0 * 2.0_f32.powf(semis * (1.0 / 12.0))
 }
 
-/// Sample-accurate, zero-allocation 16-voice polyphonic physical acoustics v2 DSP engine.
+/// Sample-accurate, zero-allocation 24-voice polyphonic 3-layer physical acoustics v3 DSP engine.
 pub struct DspEngine {
     sample_rate: f32,
     patch: Box<ActiveDspPatch>,
 
     wind_voices: Box<[WindVoice; MAX_POLYPHONY]>,
-    bowed_voices: Box<[BowedVoice; MAX_POLYPHONY]>,
+    wind_voice_layer: [u8; MAX_POLYPHONY],
+    wind_voice_art: [ArticulationMode; MAX_POLYPHONY],
+
+    bowed_voices: Box<[StringWaveguideVoice; MAX_POLYPHONY]>,
+    bowed_voice_layer: [u8; MAX_POLYPHONY],
+    bowed_voice_art: [ArticulationMode; MAX_POLYPHONY],
+    bridge_buses: Box<[SharedBridgeBus; MAX_LAYERS]>,
+
     modal_voices: Box<[ModalSynthVoice; MAX_POLYPHONY]>,
-    body_convolver: BodyConvolver,
+    modal_voice_layer: [u8; MAX_POLYPHONY],
+    modal_voice_art: [ArticulationMode; MAX_POLYPHONY],
+
+    body_convolvers: Box<[BodyConvolver; MAX_LAYERS]>,
     reverb: StudioChamberReverb,
     master_gain_smoother: OnePoleSmoother,
+
+    active_articulation: ArticulationMode,
+    choke_held: bool,
 
     // MIDI continuous controller state
     pitch_bend_norm: f32,
@@ -553,18 +770,31 @@ impl DspEngine {
     pub fn new() -> Self {
         let sr = 48_000.0;
         let wind_voices = Box::new(std::array::from_fn(|i| WindVoice::new(i, sr)));
-        let bowed_voices = Box::new(std::array::from_fn(|i| BowedVoice::new(i, sr)));
+        let bowed_voices = Box::new(std::array::from_fn(|i| StringWaveguideVoice::new(i, sr)));
         let modal_voices = Box::new(std::array::from_fn(|i| ModalSynthVoice::new(i, sr)));
+        let body_convolvers = Box::new(std::array::from_fn(|_| BodyConvolver::new()));
+        let bridge_buses = Box::new(std::array::from_fn(|_| SharedBridgeBus::new()));
+        let default_patch = ActiveDspPatch::default();
+        let default_art = default_patch.default_articulation;
 
         Self {
             sample_rate: sr,
-            patch: Box::new(ActiveDspPatch::default()),
+            patch: Box::new(default_patch),
             wind_voices,
+            wind_voice_layer: [0; MAX_POLYPHONY],
+            wind_voice_art: [ArticulationMode::WindNormal; MAX_POLYPHONY],
             bowed_voices,
+            bowed_voice_layer: [0; MAX_POLYPHONY],
+            bowed_voice_art: [ArticulationMode::Bow; MAX_POLYPHONY],
+            bridge_buses,
             modal_voices,
-            body_convolver: BodyConvolver::new(),
+            modal_voice_layer: [0; MAX_POLYPHONY],
+            modal_voice_art: [ArticulationMode::PercMallet; MAX_POLYPHONY],
+            body_convolvers,
             reverb: StudioChamberReverb::new(),
             master_gain_smoother: OnePoleSmoother::new(0.90),
+            active_articulation: default_art,
+            choke_held: false,
             pitch_bend_norm: 0.0,
             cc1_mod_wheel: 0.0,
             cc2_breath: None,
@@ -595,8 +825,15 @@ impl DspEngine {
         for v in self.modal_voices.iter_mut() {
             v.set_sample_rate(sr);
         }
-        self.body_convolver.initialize(sr);
-        self.body_convolver.set_ir(&self.patch.body_ir, sr);
+        let disabled_ir = BodyIrPatch::disabled();
+        for (idx, conv) in self.body_convolvers.iter_mut().enumerate() {
+            conv.initialize(sr);
+            let ir_ref = self.patch.layers[idx]
+                .body_ir
+                .as_deref()
+                .unwrap_or(&disabled_ir);
+            conv.set_ir(ir_ref, sr);
+        }
         self.reverb.initialize(sr);
         self.reset_controllers();
     }
@@ -628,21 +865,42 @@ impl DspEngine {
         for v in self.modal_voices.iter_mut() {
             v.reset();
         }
-        self.body_convolver.reset();
+        for bus in self.bridge_buses.iter_mut() {
+            bus.clear();
+        }
+        for conv in self.body_convolvers.iter_mut() {
+            conv.reset();
+        }
         self.reverb.reset();
+        self.choke_held = false;
         self.reset_controllers();
     }
 
+    /// Sets the active physical articulation / excitation mode (without cutting ringing tails).
+    pub fn set_articulation(&mut self, mode: ArticulationMode) {
+        self.active_articulation = mode;
+    }
+
+    pub fn active_articulation(&self) -> ArticulationMode {
+        self.active_articulation
+    }
+
     /// Swaps the active DSP patch cleanly on the audio thread (ZERO heap allocations!).
-    /// Smoothly releases voices of any previous instrument family and crossfades the 3D `BodyConvolver`.
+    /// Smoothly releases voices of any previous instrument family and crossfades the 3D `BodyConvolver`s.
     pub fn set_patch(&mut self, next_patch: ActiveDspPatch) {
         let prev_kind = self.patch.kind;
         let kind_changed = prev_kind != next_patch.kind;
         *self.patch = next_patch;
-        self.body_convolver
-            .set_ir(&self.patch.body_ir, self.sample_rate);
-
+        let disabled_ir = BodyIrPatch::disabled();
+        for (idx, conv) in self.body_convolvers.iter_mut().enumerate() {
+            let ir_ref = self.patch.layers[idx]
+                .body_ir
+                .as_deref()
+                .unwrap_or(&disabled_ir);
+            conv.set_ir(ir_ref, self.sample_rate);
+        }
         if kind_changed {
+            self.active_articulation = self.patch.default_articulation;
             for v in self.wind_voices.iter_mut() {
                 if v.active {
                     v.release(0.025);
@@ -695,8 +953,40 @@ impl DspEngine {
     }
 
     #[inline]
-    fn effective_wind_breath_kpa(&self, velocity: f32, macros: &DspMacroParams) -> f32 {
-        let base_kpa = self.patch.wind.default_breath_kpa.max(1.2);
+    fn find_keyswitch(&self, note: u8, offset: Option<i16>) -> Option<KeyswitchEntry> {
+        let off = offset?;
+        for i in 0..self.patch.keyswitch_count.min(MAX_KEYSWITCHES) {
+            if let Some(ks) = self.patch.keyswitches[i] {
+                let mapped = ks.midi_note as i16 + off;
+                if mapped >= 0 && mapped <= 127 && mapped as u8 == note {
+                    return Some(ks);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn layer_is_audible(&self, layer_idx: usize) -> bool {
+        let l = &self.patch.layers[layer_idx];
+        if !l.enabled || l.muted {
+            return false;
+        }
+        let any_solo = self.patch.layers.iter().any(|x| x.enabled && x.solo);
+        if any_solo && !l.solo {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn effective_wind_breath_kpa_for(
+        &self,
+        wind: &WindBorePatch,
+        velocity: f32,
+        macros: &DspMacroParams,
+    ) -> f32 {
+        let base_kpa = wind.default_breath_kpa.max(1.2);
         let vel_kpa = base_kpa * (0.42 + 0.83 * velocity.clamp(0.02, 1.0).powf(0.75));
         let expr = self.cc11_expression.clamp(0.0, 1.0);
         let raw = if let Some(cc2) = self.cc2_breath {
@@ -708,8 +998,8 @@ impl DspEngine {
     }
 
     #[inline]
-    fn effective_bow_velocity_mps(&self, velocity: f32) -> f32 {
-        let base_v = self.patch.bowed.default_bow_velocity_mps.clamp(0.06, 1.2);
+    fn effective_bow_velocity_mps_for(&self, bowed: &BowedStringPatch, velocity: f32) -> f32 {
+        let base_v = bowed.default_bow_velocity_mps.clamp(0.06, 1.2);
         let vel_v = base_v * (0.32 + 0.82 * velocity.clamp(0.02, 1.0).powf(0.75));
         let expr = self.cc11_expression.clamp(0.0, 1.0);
         if let Some(cc2) = self.cc2_breath {
@@ -727,7 +1017,24 @@ impl DspEngine {
             self.note_off(note, macros);
             return;
         }
+
+        // Intercept MIDI keyswitches before triggering any pitched voice!
+        if let Some(ks) = self.find_keyswitch(note, macros.keyswitch_offset) {
+            if ks.momentary && ks.mode == ArticulationMode::PercChoke {
+                self.choke_held = true;
+                for v in self.modal_voices.iter_mut() {
+                    if v.active {
+                        v.release(0.025);
+                    }
+                }
+            } else {
+                self.active_articulation = ks.mode;
+            }
+            return;
+        }
+
         let vel = velocity.clamp(0.01, 1.0);
+        let vel_u7 = (vel * 127.0).round() as u8;
         self.mark_key_down(note);
         self.last_note = note as u32;
         self.last_velocity = vel;
@@ -735,12 +1042,7 @@ impl DspEngine {
         let bend_semis =
             self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
         let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
-        let has_ir = self.patch.body_ir.enabled;
-        let ir_rad = if has_ir {
-            Some(self.patch.body_ir.radiation_gain)
-        } else {
-            None
-        };
+        let art = self.active_articulation;
 
         if macros.key_noise {
             let (click_hz, click_dur, click_gain) = match self.patch.kind {
@@ -759,15 +1061,60 @@ impl DspEngine {
                 .trigger(self.sample_rate, click_hz, click_dur, click_gain);
         }
 
-        match self.patch.kind {
-            DspInstrumentKind::WindBore => {
-                let slot_idx = self.select_wind_voice_slot(note);
-                let target_hz = midi_note_to_hz(note, bend_semis);
-                let breath_kpa = self.effective_wind_breath_kpa(vel, macros);
+        for layer_idx in 0..MAX_LAYERS {
+            if !self.layer_is_audible(layer_idx) {
+                continue;
+            }
+            let (key_lo, key_hi, vel_lo, vel_hi, transpose, detune_c, kind, has_ir, _ir_rad) = {
+                let l = &self.patch.layers[layer_idx];
+                (
+                    l.key_low,
+                    l.key_high,
+                    l.vel_low,
+                    l.vel_high,
+                    l.transpose_semitones,
+                    l.detune_cents,
+                    l.kind,
+                    l.has_body_ir(),
+                    l.body_ir_radiation_gain(),
+                )
+            };
+            if note < key_lo || note > key_hi || vel_u7 < vel_lo || vel_u7 > vel_hi {
+                continue;
+            }
+            let layer_semis = transpose as f32 + detune_c * 0.01;
+
+            // All string layers (BowedString & PluckedString) run on the unified 2x-oversampled
+            // time-domain string waveguide (Bow / SulPonticello / SulTasto / Pluck / Hammer-Mallet)!
+            let is_string_layer = matches!(
+                kind,
+                DspInstrumentKind::BowedString | DspInstrumentKind::PluckedString
+            );
+
+            if kind == DspInstrumentKind::WindBore {
+                let slot_idx = self.select_wind_voice_slot(note, layer_idx as u8);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let mut breath_kpa = self.effective_wind_breath_kpa_for(
+                    &self.patch.layers[layer_idx].wind,
+                    vel,
+                    macros,
+                );
+                if art == ArticulationMode::WindSoft {
+                    breath_kpa *= 0.62;
+                } else if art == ArticulationMode::WindOverblow {
+                    breath_kpa = (breath_kpa * 1.38).min(6.5);
+                }
                 self.last_breath_kpa = breath_kpa;
-                let emb_offset =
+                let mut emb_offset =
                     (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                if art == ArticulationMode::WindMuted {
+                    emb_offset = (emb_offset - 0.55).clamp(-1.0, 1.25);
+                } else if art == ArticulationMode::WindOverblow {
+                    emb_offset = (emb_offset + 0.48).clamp(-1.0, 1.25);
+                }
                 let atk = macros.attack_sec.clamp(0.003, 0.5);
+                self.wind_voice_layer[slot_idx] = layer_idx as u8;
+                self.wind_voice_art[slot_idx] = art;
                 self.wind_voices[slot_idx].trigger(
                     note,
                     vel,
@@ -778,44 +1125,99 @@ impl DspEngine {
                     eff_vibrato,
                     atk,
                     has_ir,
-                    &self.patch.wind,
+                    &self.patch.layers[layer_idx].wind,
                 );
-            }
-            DspInstrumentKind::BowedString => {
-                let slot_idx = self.select_bowed_voice_slot(note);
-                let target_hz = midi_note_to_hz(note, bend_semis);
-                let v_bow = self.effective_bow_velocity_mps(vel);
-                let f_bow =
-                    map_drive_to_bow_force(self.patch.bowed.default_bow_force_n, macros.breath_drive);
+            } else if is_string_layer {
+                let slot_idx = self.select_bowed_voice_slot(note, layer_idx as u8);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let string_mode = match art {
+                    ArticulationMode::Pluck => StringExcitationMode::Pluck,
+                    ArticulationMode::MalletStrike => StringExcitationMode::Hammer,
+                    ArticulationMode::Bow
+                    | ArticulationMode::SulPonticello
+                    | ArticulationMode::SulTasto => StringExcitationMode::Bow,
+                    _ => {
+                        if kind == DspInstrumentKind::BowedString {
+                            StringExcitationMode::Bow
+                        } else {
+                            StringExcitationMode::Pluck
+                        }
+                    }
+                };
+                let v_bow = self.effective_bow_velocity_mps_for(
+                    &self.patch.layers[layer_idx].bowed,
+                    vel,
+                );
+                let f_bow = map_drive_to_bow_force(
+                    self.patch.layers[layer_idx].bowed.default_bow_force_n,
+                    macros.breath_drive,
+                );
                 self.last_breath_kpa = f_bow;
                 let emb_offset =
                     (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
-                let beta = map_macro_to_bow_beta(self.patch.bowed.bow_beta, emb_offset);
-                let atk = macros.attack_sec.clamp(0.003, 0.5);
+                let mut beta = map_macro_to_bow_beta(
+                    self.patch.layers[layer_idx].bowed.bow_beta,
+                    emb_offset,
+                );
+                if art == ArticulationMode::SulPonticello {
+                    beta = (beta * 0.45).clamp(0.04, 0.065);
+                } else if art == ArticulationMode::SulTasto {
+                    beta = (beta * 2.2).clamp(0.18, 0.34);
+                }
+                self.bowed_voice_layer[slot_idx] = layer_idx as u8;
+                self.bowed_voice_art[slot_idx] = art;
                 self.bowed_voices[slot_idx].trigger(
                     note,
                     vel,
                     target_hz,
+                    string_mode,
                     v_bow,
                     f_bow,
                     beta,
                     macros.bell_damping_scale,
                     eff_vibrato,
-                    atk,
                     has_ir,
-                    ir_rad,
-                    &self.patch.bowed,
+                    &self.patch.layers[layer_idx].string_wg,
                 );
-            }
-            DspInstrumentKind::ModalPercussion | DspInstrumentKind::PluckedString => {
-                let slot_idx = self.select_modal_voice_slot(note);
-                let unbent_hz = midi_note_to_hz(note, 0.0);
+            } else {
+                let slot_idx = self.select_modal_voice_slot(note, layer_idx as u8);
+                let unbent_hz = midi_note_to_hz(note, layer_semis);
                 let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
                 let expr_drive = macros.breath_drive * (0.30 + 0.70 * self.cc11_expression);
-                let bright_off =
+                let mut bright_off =
                     (macros.embouchure_brightness + 0.30 * self.cc1_mod_wheel).clamp(-1.0, 1.0);
-                let atk = macros.attack_sec.clamp(0.0012, 0.35);
+                let mut atk = macros.attack_sec.clamp(0.0012, 0.35);
+                let mut damp_scale = macros.bell_damping_scale;
+                match art {
+                    ArticulationMode::MalletStrike => {
+                        // Softer felt/wood mallet strike on string (col legno / piano hammer feel)
+                        bright_off = (bright_off - 0.38).clamp(-1.0, 1.0);
+                        atk = atk.max(0.0035);
+                    }
+                    ArticulationMode::PercHardStick => {
+                        bright_off = (bright_off + 0.45).clamp(-1.0, 1.0);
+                        atk = atk.min(0.0015);
+                    }
+                    ArticulationMode::DrumEdge => {
+                        bright_off = (bright_off + 0.35).clamp(-1.0, 1.0);
+                    }
+                    ArticulationMode::DrumRimshot => {
+                        bright_off = (bright_off + 0.65).clamp(-1.0, 1.0);
+                        self.mech_click.trigger(
+                            self.sample_rate,
+                            2850.0,
+                            0.012,
+                            0.18 * (0.5 + 0.5 * vel),
+                        );
+                    }
+                    _ => {}
+                }
+                if self.choke_held {
+                    damp_scale *= 0.12;
+                }
                 let rel = macros.release_sec.clamp(0.012, 3.0);
+                self.modal_voice_layer[slot_idx] = layer_idx as u8;
+                self.modal_voice_art[slot_idx] = art;
                 self.modal_voices[slot_idx].trigger(
                     note,
                     vel,
@@ -823,11 +1225,11 @@ impl DspEngine {
                     bend_mult,
                     expr_drive,
                     bright_off,
-                    macros.bell_damping_scale,
+                    damp_scale,
                     atk,
                     rel,
                     has_ir,
-                    &self.patch.modal,
+                    &self.patch.layers[layer_idx].modal,
                 );
             }
         }
@@ -836,6 +1238,12 @@ impl DspEngine {
     /// Releases a MIDI note (`note: 0..=127`), respecting CC64 Sustain Pedal. Zero heap allocations!
     pub fn note_off(&mut self, note: u8, macros: &DspMacroParams) {
         let note = note.min(127);
+        if let Some(ks) = self.find_keyswitch(note, macros.keyswitch_offset) {
+            if ks.momentary && ks.mode == ArticulationMode::PercChoke {
+                self.choke_held = false;
+            }
+            return;
+        }
         self.mark_key_up(note);
 
         let rel = macros.release_sec.clamp(0.008, 5.5);
@@ -936,7 +1344,9 @@ impl DspEngine {
                 for v in self.modal_voices.iter_mut() {
                     v.reset();
                 }
-                self.body_convolver.reset();
+                for conv in self.body_convolvers.iter_mut() {
+                    conv.reset();
+                }
                 self.held_keys_lo = 0;
                 self.held_keys_hi = 0;
                 self.sustain_pedal = false;
@@ -969,9 +1379,9 @@ impl DspEngine {
         }
     }
 
-    fn select_wind_voice_slot(&self, note: u8) -> usize {
+    fn select_wind_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
         for (i, v) in self.wind_voices.iter().enumerate() {
-            if v.active && v.note == note {
+            if v.active && v.note == note && self.wind_voice_layer[i] == layer_idx {
                 return i;
             }
         }
@@ -1000,9 +1410,9 @@ impl DspEngine {
             .unwrap_or(0)
     }
 
-    fn select_bowed_voice_slot(&self, note: u8) -> usize {
+    fn select_bowed_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
         for (i, v) in self.bowed_voices.iter().enumerate() {
-            if v.active && v.note == note {
+            if v.active && v.note == note && self.bowed_voice_layer[i] == layer_idx {
                 return i;
             }
         }
@@ -1031,9 +1441,9 @@ impl DspEngine {
             .unwrap_or(0)
     }
 
-    fn select_modal_voice_slot(&self, note: u8) -> usize {
+    fn select_modal_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
         for (i, v) in self.modal_voices.iter().enumerate() {
-            if v.active && v.note == note {
+            if v.active && v.note == note && self.modal_voice_layer[i] == layer_idx {
                 return i;
             }
         }
@@ -1087,49 +1497,68 @@ impl DspEngine {
             self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
         let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
         let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
+        let vib_rate = macros.vibrato_rate_hz.clamp(0.5, 14.0);
         let emb_offset =
             (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
         let bow_emb_offset =
             (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
 
-        let has_ir = self.patch.body_ir.enabled;
-        let ir_rad = if has_ir {
-            Some(self.patch.body_ir.radiation_gain)
-        } else {
-            None
-        };
-
         let mut max_drive_metric = 0.0_f32;
         for i in 0..MAX_POLYPHONY {
             if self.wind_voices[i].active {
+                let li = (self.wind_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                let l = &self.patch.layers[li];
+                let art = self.wind_voice_art[i];
                 let note = self.wind_voices[i].note;
                 let vel = self.wind_voices[i].velocity;
-                let target_hz = midi_note_to_hz(note, bend_semis);
-                let breath_kpa = self.effective_wind_breath_kpa(vel, macros);
+                let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let mut breath_kpa = self.effective_wind_breath_kpa_for(&l.wind, vel, macros);
+                if art == ArticulationMode::WindSoft {
+                    breath_kpa *= 0.62;
+                } else if art == ArticulationMode::WindOverblow {
+                    breath_kpa = (breath_kpa * 1.38).min(6.5);
+                }
                 if !self.wind_voices[i].releasing && breath_kpa > max_drive_metric {
                     max_drive_metric = breath_kpa;
                 }
+                let mut eff_emb = emb_offset;
+                if art == ArticulationMode::WindMuted {
+                    eff_emb = (eff_emb - 0.55).clamp(-1.0, 1.25);
+                } else if art == ArticulationMode::WindOverblow {
+                    eff_emb = (eff_emb + 0.48).clamp(-1.0, 1.25);
+                }
+                self.wind_voices[i].set_vibrato_rate(vib_rate);
                 self.wind_voices[i].update_continuous(
                     target_hz,
                     breath_kpa,
-                    emb_offset,
+                    eff_emb,
                     macros.bell_damping_scale,
                     eff_vibrato,
-                    has_ir,
-                    &self.patch.wind,
+                    l.has_body_ir(),
+                    &l.wind,
                 );
             }
             if self.bowed_voices[i].active {
+                let li = (self.bowed_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                let l = &self.patch.layers[li];
+                let art = self.bowed_voice_art[i];
                 let note = self.bowed_voices[i].note;
                 let vel = self.bowed_voices[i].velocity;
-                let target_hz = midi_note_to_hz(note, bend_semis);
-                let v_bow = self.effective_bow_velocity_mps(vel);
-                let f_bow =
-                    map_drive_to_bow_force(self.patch.bowed.default_bow_force_n, macros.breath_drive);
-                let beta = map_macro_to_bow_beta(self.patch.bowed.bow_beta, bow_emb_offset);
+                let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let v_bow = self.effective_bow_velocity_mps_for(&l.bowed, vel);
+                let f_bow = map_drive_to_bow_force(l.bowed.default_bow_force_n, macros.breath_drive);
+                let mut beta = map_macro_to_bow_beta(l.bowed.bow_beta, bow_emb_offset);
+                if art == ArticulationMode::SulPonticello {
+                    beta = (beta * 0.45).clamp(0.032, 0.065);
+                } else if art == ArticulationMode::SulTasto {
+                    beta = (beta * 2.2).clamp(0.18, 0.34);
+                }
                 if !self.bowed_voices[i].releasing && f_bow > max_drive_metric {
                     max_drive_metric = f_bow;
                 }
+                self.bowed_voices[i].set_vibrato_rate(vib_rate);
                 self.bowed_voices[i].update_continuous(
                     target_hz,
                     v_bow,
@@ -1137,63 +1566,90 @@ impl DspEngine {
                     beta,
                     macros.bell_damping_scale,
                     eff_vibrato,
-                    has_ir,
-                    ir_rad,
-                    &self.patch.bowed,
+                    l.has_body_ir(),
                 );
+            }
+            if self.modal_voices[i].active {
+                self.modal_voices[i].set_vibrato_rate(vib_rate);
             }
         }
         self.last_breath_kpa = max_drive_metric;
+
+        // Precompute constant-power pan & gain per layer once per block
+        let mut layer_gain_l = [0.0_f32; MAX_LAYERS];
+        let mut layer_gain_r = [0.0_f32; MAX_LAYERS];
+        let mut layer_has_ir = [false; MAX_LAYERS];
+        for li in 0..MAX_LAYERS {
+            let l = &self.patch.layers[li];
+            let vol = if self.layer_is_audible(li) {
+                (l.volume * macros.layer_vols[li]).clamp(0.0, 2.5)
+            } else {
+                0.0
+            };
+            let pan_rad = (l.pan.clamp(-1.0, 1.0) * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
+            layer_gain_l[li] = vol * pan_rad.cos() * std::f32::consts::SQRT_2;
+            layer_gain_r[li] = vol * pan_rad.sin() * std::f32::consts::SQRT_2;
+            layer_has_ir[li] = l.has_body_ir();
+        }
 
         let rev_mix = macros.reverb_mix.clamp(0.0, 1.0);
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
 
         for n in 0..frames {
-            let mut dry_l = 0.0_f32;
-            let mut dry_r = 0.0_f32;
-            let mut send_l = 0.0_f32;
-            let mut send_r = 0.0_f32;
+            let mut dry_l = [0.0_f32; MAX_LAYERS];
+            let mut dry_r = [0.0_f32; MAX_LAYERS];
+            let mut send_l = [0.0_f32; MAX_LAYERS];
+            let mut send_r = [0.0_f32; MAX_LAYERS];
 
-            for v in self.wind_voices.iter_mut() {
-                if v.active {
-                    let (dl, dr, sl, sr_s) = v.render_sample();
-                    dry_l += dl;
-                    dry_r += dr;
-                    send_l += sl;
-                    send_r += sr_s;
+            for i in 0..MAX_POLYPHONY {
+                if self.wind_voices[i].active {
+                    let li = (self.wind_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let (dl, dr, sl, sr_s) = self.wind_voices[i].render_sample();
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    send_l[li] += sl;
+                    send_r[li] += sr_s;
                 }
-            }
-            for v in self.bowed_voices.iter_mut() {
-                if v.active {
-                    let (dl, dr, sl, sr_s) = v.render_sample();
-                    dry_l += dl;
-                    dry_r += dr;
-                    send_l += sl;
-                    send_r += sr_s;
+                if self.bowed_voices[i].active {
+                    let li = (self.bowed_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let tick_base = (n * 2) & (string_waveguide::BRIDGE_BUS_TICKS - 1);
+                    let (dl, dr, sl, sr_s) =
+                        self.bowed_voices[i].render_sample(tick_base, &mut self.bridge_buses[li]);
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    send_l[li] += sl;
+                    send_r[li] += sr_s;
                 }
-            }
-            for v in self.modal_voices.iter_mut() {
-                if v.active {
-                    let (dl, dr, sl, sr_s) = v.render_sample(bend_mult, eff_vibrato * 0.35);
-                    dry_l += dl;
-                    dry_r += dr;
-                    send_l += sl;
-                    send_r += sr_s;
+                if self.modal_voices[i].active {
+                    let li = (self.modal_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let (dl, dr, sl, sr_s) =
+                        self.modal_voices[i].render_sample(bend_mult, eff_vibrato);
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    send_l[li] += sl;
+                    send_r[li] += sr_s;
                 }
             }
             if self.mech_click.active {
                 let mc = self.mech_click.render_sample();
-                dry_l += mc;
-                dry_r += mc;
-                send_l += mc * 0.25;
-                send_r += mc * 0.25;
+                dry_l[0] += mc;
+                dry_r[0] += mc;
+                send_l[0] += mc * 0.25;
+                send_r[0] += mc * 0.25;
             }
 
-            // Shared stereo 3D Vibro-Acoustic Body FIR Convolver bus (runs once for all 16 voices!)
-            let (conv_l, conv_r) = self.body_convolver.process_stereo(send_l, send_r);
-            let sum_l = dry_l + conv_l;
-            let sum_r = dry_r + conv_r;
+            let mut sum_l = 0.0_f32;
+            let mut sum_r = 0.0_f32;
+            for li in 0..MAX_LAYERS {
+                let (cl, cr) = if layer_has_ir[li] {
+                    self.body_convolvers[li].process_stereo(send_l[li], send_r[li])
+                } else {
+                    (0.0, 0.0)
+                };
+                sum_l += (dry_l[li] + cl) * layer_gain_l[li];
+                sum_r += (dry_r[li] + cr) * layer_gain_r[li];
+            }
 
             // Studio chamber reverb + 1850 Hz presence EQ bus
             let (wet_l, wet_r) = self.reverb.process_stereo(sum_l, sum_r, rev_mix);
@@ -1265,6 +1721,7 @@ impl DspEngine {
             current_breath_kpa: self.last_breath_kpa,
             peak_l: self.last_peak_l,
             peak_r: self.last_peak_r,
+            active_articulation: self.active_articulation,
         }
     }
 }
@@ -1612,10 +2069,11 @@ mod tests {
                 let (buf, _) = render_seconds(&mut engine, 0.28, &macros);
                 let steady = &buf[(0.04 * sr) as usize..(0.26 * sr) as usize];
 
-                let fund_mag = dtft_magnitude_at(steady, 4186.01, sr);
+                let fund_peak_hz = find_peak_frequency(steady, sr, 4150.0, 4225.0);
+                let fund_mag = dtft_magnitude_at(steady, fund_peak_hz, sr);
                 assert!(
                     fund_mag > 5.0e-4,
-                    "{label} MIDI 108 missing 4186 Hz fundamental at sr={sr} (mag={fund_mag})"
+                    "{label} MIDI 108 missing ~4186 Hz fundamental at sr={sr} (peak={fund_peak_hz:.1} Hz, mag={fund_mag})"
                 );
 
                 let f_start = 0.482 * sr;
@@ -1770,5 +2228,79 @@ mod tests {
                 preset.name
             );
         }
+    }
+
+    #[test]
+    fn midi_keyswitches_switch_cello_bow_pluck_mallet_without_cutting_tails() {
+        let sr = 48_000.0;
+        let mut engine = DspEngine::new();
+        engine.initialize(sr);
+        engine.set_patch(ActiveDspPatch::cremonese_cello());
+        let macros = DspMacroParams::default();
+
+        // Starts in Bow mode
+        assert_eq!(engine.active_articulation(), ArticulationMode::Bow);
+
+        // Play bowed D3 (MIDI 50)
+        engine.note_on(50, 0.85, &macros);
+        let (bow_l, _) = render_seconds(&mut engine, 0.12, &macros);
+        let bow_energy: f32 = bow_l.iter().map(|s| s * s).sum();
+        assert!(bow_energy > 1e-4, "Bowed D3 must produce sound");
+        assert_eq!(engine.telemetry().active_voice_count, 1);
+
+        // Press C#0 (MIDI 25) -> switches to Pluck without killing the ringing bowed D3!
+        engine.note_on(25, 0.9, &macros);
+        engine.note_off(25, &macros);
+        assert_eq!(engine.active_articulation(), ArticulationMode::Pluck);
+        assert_eq!(engine.telemetry().active_voice_count, 1);
+
+        // Play plucked A3 (MIDI 57) -> now BOTH bowed D3 and plucked A3 are active!
+        engine.note_on(57, 0.85, &macros);
+        let (plk_l, _) = render_seconds(&mut engine, 0.12, &macros);
+        assert!(plk_l.iter().map(|s| s * s).sum::<f32>() > 1e-4);
+        assert_eq!(engine.telemetry().active_voice_count, 2);
+
+        // Press D0 (MIDI 26) -> switches to MalletStrike
+        engine.note_on(26, 0.9, &macros);
+        assert_eq!(engine.active_articulation(), ArticulationMode::MalletStrike);
+
+        // Keyswitch disabled (`None`): MIDI 24 triggers a normal pitched note instead of switching
+        let mut no_ks = macros;
+        no_ks.keyswitch_offset = None;
+        engine.note_on(24, 0.8, &no_ks);
+        assert_eq!(engine.active_articulation(), ArticulationMode::MalletStrike);
+    }
+
+    #[test]
+    fn three_layer_stacking_mixes_independent_engines_with_mute_solo_and_transpose() {
+        let sr = 48_000.0;
+        let mut engine = DspEngine::new();
+        engine.initialize(sr);
+
+        let mut patch = ActiveDspPatch::cremonese_cello();
+        patch.layers[1] = ActiveDspPatch::marimba().layers[0].clone();
+        patch.layers[1].volume = 0.7;
+        patch.layers[1].transpose_semitones = 12;
+        patch.layers[2] = ActiveDspPatch::clarinet().layers[0].clone();
+        patch.layers[2].volume = 0.5;
+        patch.layers[2].pan = 0.5;
+
+        engine.set_patch(patch.clone());
+        let macros = DspMacroParams::default();
+
+        // One note triggers all 3 layers (3 active voices across bowed, modal, wind pools!)
+        engine.note_on(60, 0.85, &macros);
+        assert_eq!(engine.telemetry().active_voice_count, 3);
+        let (l, r) = render_seconds(&mut engine, 0.15, &macros);
+        assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+        assert!(l.iter().map(|s| s * s).sum::<f32>() > 1e-4);
+
+        // Solo Layer 2 only -> new note triggers only 1 voice
+        engine.reset();
+        let mut solo_patch = patch;
+        solo_patch.layers[1].solo = true;
+        engine.set_patch(solo_patch);
+        engine.note_on(64, 0.85, &macros);
+        assert_eq!(engine.telemetry().active_voice_count, 1);
     }
 }

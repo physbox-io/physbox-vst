@@ -31,24 +31,23 @@ use std::f32::consts::TAU;
 
 use super::biquad::flush_denormal;
 
-/// Maximum tap count stored inside `BodyIrPatch` (`ActiveDspPatch`), covering
-/// 85.3 ms at up to 96 kHz (`8192` taps; `BodyConvolver` further resamples up to
-/// `16384` taps internally if initialized at 192 kHz).
-pub const MAX_BODY_IR_TAPS: usize = 8192;
+/// Maximum tap count stored inside `BodyIrPatch` (up to 500 ms @ 48 kHz WebGPU stereo FDTD IR).
+pub const MAX_BODY_IR_TAPS: usize = 24_000;
 
 const PART_LEN: usize = 64;
 const FFT_LEN: usize = PART_LEN * 2; // 128
-const MAX_INTERNAL_TAPS: usize = 16_384; // 85.3 ms @ 192 kHz
-const MAX_PARTITIONS: usize = MAX_INTERNAL_TAPS / PART_LEN; // 256
-const MAX_TAIL_PARTITIONS: usize = MAX_PARTITIONS - 1; // 255
+const MAX_INTERNAL_TAPS: usize = 24_576; // 384 partitions * 64
+const MAX_PARTITIONS: usize = MAX_INTERNAL_TAPS / PART_LEN; // 384
+const MAX_TAIL_PARTITIONS: usize = MAX_PARTITIONS - 1; // 383
 
-/// Real-time-safe 3D Body Impulse Response payload carried inside `ActiveDspPatch` (zero `Vec`s!).
+/// Real-time-safe 3D Body Impulse Response payload (wrapped in `Arc` inside `ActiveLayerPatch`).
 #[derive(Clone)]
 pub struct BodyIrPatch {
     pub enabled: bool,
     pub sample_rate: f32,
     pub len: usize,
-    pub samples: [f32; MAX_BODY_IR_TAPS],
+    pub samples: Vec<f32>,
+    pub samples_r: Option<Vec<f32>>,
     pub radiation_gain: f32,
     pub signature_hash: u64,
 }
@@ -65,7 +64,8 @@ impl BodyIrPatch {
             enabled: false,
             sample_rate: 48_000.0,
             len: 0,
-            samples: [0.0; MAX_BODY_IR_TAPS],
+            samples: Vec::new(),
+            samples_r: None,
             radiation_gain: 1.0,
             signature_hash: 0,
         }
@@ -77,39 +77,67 @@ impl BodyIrPatch {
         radiation_gain: f32,
         signature_hash: u64,
     ) -> Self {
-        if src.is_empty() {
+        Self::from_stereo_slices(src, None, sample_rate, radiation_gain, signature_hash)
+    }
+
+    pub fn from_stereo_slices(
+        src_l: &[f32],
+        src_r: Option<&[f32]>,
+        sample_rate: f32,
+        radiation_gain: f32,
+        signature_hash: u64,
+    ) -> Self {
+        if src_l.is_empty() {
             return Self::disabled();
         }
-        let mut out = Self::disabled();
         let sr = if sample_rate.is_finite() && sample_rate >= 8_000.0 {
             sample_rate
         } else {
             48_000.0
         };
-        let copy_len = src.len().min(MAX_BODY_IR_TAPS);
+        let copy_len = src_l.len().min(MAX_BODY_IR_TAPS);
+        let mut samples = Vec::with_capacity(copy_len);
         let mut peak = 0.0_f32;
-        for (dst, &s) in out.samples[..copy_len].iter_mut().zip(src.iter().take(copy_len)) {
+        for &s in src_l.iter().take(copy_len) {
             let clean = if s.is_finite() { s } else { 0.0 };
-            *dst = clean;
+            samples.push(clean);
             peak = peak.max(clean.abs());
         }
+        let samples_r = src_r.and_then(|r_slice| {
+            if r_slice.is_empty() {
+                return None;
+            }
+            let r_len = r_slice.len().min(copy_len);
+            let mut rv = Vec::with_capacity(copy_len);
+            for i in 0..copy_len {
+                let s = if i < r_len { r_slice[i] } else { 0.0 };
+                let clean = if s.is_finite() { s } else { 0.0 };
+                rv.push(clean);
+                peak = peak.max(clean.abs());
+            }
+            Some(rv)
+        });
         if peak < 1.0e-8 {
             return Self::disabled();
         }
-        out.enabled = true;
-        out.sample_rate = sr;
-        out.len = copy_len;
-        out.radiation_gain = if radiation_gain.is_finite() && radiation_gain > 0.0 {
-            radiation_gain.clamp(0.1, 4.0)
-        } else {
-            1.0
-        };
-        out.signature_hash = if signature_hash != 0 {
+        let sig = if signature_hash != 0 {
             signature_hash
         } else {
-            hash_ir_samples(&out.samples[..copy_len], sr)
+            hash_ir_samples(&samples, sr)
         };
-        out
+        Self {
+            enabled: true,
+            sample_rate: sr,
+            len: copy_len,
+            samples,
+            samples_r,
+            radiation_gain: if radiation_gain.is_finite() && radiation_gain > 0.0 {
+                radiation_gain.clamp(0.1, 4.0)
+            } else {
+                1.0
+            },
+            signature_hash: sig,
+        }
     }
 }
 
@@ -215,12 +243,14 @@ impl Radix2Tables128 {
 /// Single zero-latency stereo UPOLS convolver engine with pre-allocated FDL & spectrum buffers.
 struct ConvolverSlot {
     active: bool,
+    is_stereo: bool,
     has_energy: bool,
     silent_blocks: usize,
     num_partitions: usize,
 
     // Partition 0 (`0..64`) direct-form time-domain head + double-mirrored contiguous history
     head_ir: [f32; PART_LEN],
+    head_ir_r: [f32; PART_LEN],
     head_hist_l: [f32; PART_LEN * 2],
     head_hist_r: [f32; PART_LEN * 2],
     head_pos: usize,
@@ -237,8 +267,12 @@ struct ConvolverSlot {
     // Pre-allocated flattened `[MAX_TAIL_PARTITIONS * FFT_LEN]` spectra (zero runtime allocs!)
     h_tail_re: Vec<f32>,
     h_tail_im: Vec<f32>,
+    h_tail_r_re: Vec<f32>,
+    h_tail_r_im: Vec<f32>,
     fdl_re: Vec<f32>,
     fdl_im: Vec<f32>,
+    fdl_r_re: Vec<f32>,
+    fdl_r_im: Vec<f32>,
     fdl_head: usize,
 
     // Scratch buffers for FFT/IFFT
@@ -253,10 +287,12 @@ impl ConvolverSlot {
         let cap = MAX_TAIL_PARTITIONS * FFT_LEN;
         Self {
             active: false,
+            is_stereo: false,
             has_energy: false,
             silent_blocks: 0,
             num_partitions: 0,
             head_ir: [0.0; PART_LEN],
+            head_ir_r: [0.0; PART_LEN],
             head_hist_l: [0.0; PART_LEN * 2],
             head_hist_r: [0.0; PART_LEN * 2],
             head_pos: 0,
@@ -269,8 +305,12 @@ impl ConvolverSlot {
             tail_out_r: [0.0; PART_LEN],
             h_tail_re: vec![0.0; cap],
             h_tail_im: vec![0.0; cap],
+            h_tail_r_re: vec![0.0; cap],
+            h_tail_r_im: vec![0.0; cap],
             fdl_re: vec![0.0; cap],
             fdl_im: vec![0.0; cap],
+            fdl_r_re: vec![0.0; cap],
+            fdl_r_im: vec![0.0; cap],
             fdl_head: 0,
             work_re: [0.0; FFT_LEN],
             work_im: [0.0; FFT_LEN],
@@ -297,30 +337,41 @@ impl ConvolverSlot {
             let used_bins = used_tail * FFT_LEN;
             self.fdl_re[..used_bins].fill(0.0);
             self.fdl_im[..used_bins].fill(0.0);
+            self.fdl_r_re[..used_bins].fill(0.0);
+            self.fdl_r_im[..used_bins].fill(0.0);
         }
         self.fdl_head = 0;
     }
 
     fn disable(&mut self) {
         self.active = false;
+        self.is_stereo = false;
         self.clear_state();
         self.num_partitions = 0;
     }
 
-    fn load_taps(&mut self, taps: &[f32], tables: &Radix2Tables128) {
-        let len = taps.len().min(MAX_INTERNAL_TAPS);
+    fn load_taps(&mut self, taps_l: &[f32], taps_r: Option<&[f32]>, tables: &Radix2Tables128) {
+        let len = taps_l.len().min(MAX_INTERNAL_TAPS);
         if len == 0 {
             self.disable();
             return;
         }
         let num_parts = len.div_ceil(PART_LEN).min(MAX_PARTITIONS);
         self.num_partitions = num_parts;
+        self.is_stereo = taps_r.is_some();
         self.clear_state();
 
         // Partition 0 -> direct time-domain head
         self.head_ir.fill(0.0);
         let head_n = len.min(PART_LEN);
-        self.head_ir[..head_n].copy_from_slice(&taps[..head_n]);
+        self.head_ir[..head_n].copy_from_slice(&taps_l[..head_n]);
+        if let Some(tr) = taps_r {
+            self.head_ir_r.fill(0.0);
+            let r_head = tr.len().min(head_n);
+            self.head_ir_r[..r_head].copy_from_slice(&tr[..r_head]);
+        } else {
+            self.head_ir_r = self.head_ir;
+        }
 
         // Partitions 1 .. num_parts - 1 -> 128-point forward FFT spectra
         for p in 1..num_parts {
@@ -330,12 +381,25 @@ impl ConvolverSlot {
             self.work_re.fill(0.0);
             self.work_im.fill(0.0);
             if count > 0 {
-                self.work_re[..count].copy_from_slice(&taps[start..end]);
+                self.work_re[..count].copy_from_slice(&taps_l[start..end]);
             }
             tables.fft_in_place(&mut self.work_re, &mut self.work_im);
             let dst_off = (p - 1) * FFT_LEN;
             self.h_tail_re[dst_off..dst_off + FFT_LEN].copy_from_slice(&self.work_re);
             self.h_tail_im[dst_off..dst_off + FFT_LEN].copy_from_slice(&self.work_im);
+
+            if let Some(tr) = taps_r {
+                let r_end = (start + PART_LEN).min(tr.len());
+                let r_count = r_end.saturating_sub(start);
+                self.work_re.fill(0.0);
+                self.work_im.fill(0.0);
+                if r_count > 0 {
+                    self.work_re[..r_count].copy_from_slice(&tr[start..r_end]);
+                }
+                tables.fft_in_place(&mut self.work_re, &mut self.work_im);
+                self.h_tail_r_re[dst_off..dst_off + FFT_LEN].copy_from_slice(&self.work_re);
+                self.h_tail_r_im[dst_off..dst_off + FFT_LEN].copy_from_slice(&self.work_im);
+            }
         }
 
         self.active = true;
@@ -376,9 +440,8 @@ impl ConvolverSlot {
         let mut head_l = 0.0_f32;
         let mut head_r = 0.0_f32;
         for k in 0..PART_LEN {
-            let hk = self.head_ir[k];
-            head_l += hk * hist_l[k];
-            head_r += hk * hist_r[k];
+            head_l += self.head_ir[k] * hist_l[k];
+            head_r += self.head_ir_r[k] * hist_r[k];
         }
 
         let bp = self.block_pos;
@@ -426,17 +489,6 @@ impl ConvolverSlot {
             return;
         }
 
-        // Pack stereo overlap-save vector `z = (prev_L..cur_L) + i * (prev_R..cur_R)`
-        self.work_re[..PART_LEN].copy_from_slice(&self.prev_block_l);
-        self.work_re[PART_LEN..].copy_from_slice(&self.cur_block_l);
-        self.work_im[..PART_LEN].copy_from_slice(&self.prev_block_r);
-        self.work_im[PART_LEN..].copy_from_slice(&self.cur_block_r);
-
-        self.prev_block_l = self.cur_block_l;
-        self.prev_block_r = self.cur_block_r;
-
-        tables.fft_in_place(&mut self.work_re, &mut self.work_im);
-
         let fdl_head = if self.fdl_head == 0 {
             tail_parts - 1
         } else {
@@ -444,39 +496,112 @@ impl ConvolverSlot {
         };
         self.fdl_head = fdl_head;
         let head_off = fdl_head * FFT_LEN;
-        self.fdl_re[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_re);
-        self.fdl_im[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_im);
 
-        self.acc_re.fill(0.0);
-        self.acc_im.fill(0.0);
+        if !self.is_stereo {
+            // Fast mono-IR path: pack stereo into complex `z = L + i*R` (1 FFT + 1 IFFT)
+            self.work_re[..PART_LEN].copy_from_slice(&self.prev_block_l);
+            self.work_re[PART_LEN..].copy_from_slice(&self.cur_block_l);
+            self.work_im[..PART_LEN].copy_from_slice(&self.prev_block_r);
+            self.work_im[PART_LEN..].copy_from_slice(&self.cur_block_r);
+            self.prev_block_l = self.cur_block_l;
+            self.prev_block_r = self.cur_block_r;
 
-        for t_idx in 0..tail_parts {
-            let mut slot_idx = fdl_head + t_idx;
-            if slot_idx >= tail_parts {
-                slot_idx -= tail_parts;
+            tables.fft_in_place(&mut self.work_re, &mut self.work_im);
+            self.fdl_re[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_re);
+            self.fdl_im[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_im);
+
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+            for t_idx in 0..tail_parts {
+                let mut slot_idx = fdl_head + t_idx;
+                if slot_idx >= tail_parts {
+                    slot_idx -= tail_parts;
+                }
+                let x_off = slot_idx * FFT_LEN;
+                let h_off = t_idx * FFT_LEN;
+                let x_re = &self.fdl_re[x_off..x_off + FFT_LEN];
+                let x_im = &self.fdl_im[x_off..x_off + FFT_LEN];
+                let h_re = &self.h_tail_re[h_off..h_off + FFT_LEN];
+                let h_im = &self.h_tail_im[h_off..h_off + FFT_LEN];
+                for bin in 0..FFT_LEN {
+                    let xr = x_re[bin];
+                    let xi = x_im[bin];
+                    let hr = h_re[bin];
+                    let hi = h_im[bin];
+                    self.acc_re[bin] += xr * hr - xi * hi;
+                    self.acc_im[bin] += xr * hi + xi * hr;
+                }
             }
-            let x_off = slot_idx * FFT_LEN;
-            let h_off = t_idx * FFT_LEN;
-            let x_re = &self.fdl_re[x_off..x_off + FFT_LEN];
-            let x_im = &self.fdl_im[x_off..x_off + FFT_LEN];
-            let h_re = &self.h_tail_re[h_off..h_off + FFT_LEN];
-            let h_im = &self.h_tail_im[h_off..h_off + FFT_LEN];
-
-            for bin in 0..FFT_LEN {
-                let xr = x_re[bin];
-                let xi = x_im[bin];
-                let hr = h_re[bin];
-                let hi = h_im[bin];
-                self.acc_re[bin] += xr * hr - xi * hi;
-                self.acc_im[bin] += xr * hi + xi * hr;
+            tables.ifft_in_place(&mut self.acc_re, &mut self.acc_im);
+            for r in 0..PART_LEN {
+                self.tail_out_l[r] = flush_denormal(self.acc_re[PART_LEN + r]);
+                self.tail_out_r[r] = flush_denormal(self.acc_im[PART_LEN + r]);
             }
-        }
+        } else {
+            // True stereo IR path: independent L and R UPOLS convolutions
+            // Left channel
+            self.work_re[..PART_LEN].copy_from_slice(&self.prev_block_l);
+            self.work_re[PART_LEN..].copy_from_slice(&self.cur_block_l);
+            self.work_im.fill(0.0);
+            self.prev_block_l = self.cur_block_l;
+            tables.fft_in_place(&mut self.work_re, &mut self.work_im);
+            self.fdl_re[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_re);
+            self.fdl_im[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_im);
 
-        tables.ifft_in_place(&mut self.acc_re, &mut self.acc_im);
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+            for t_idx in 0..tail_parts {
+                let mut slot_idx = fdl_head + t_idx;
+                if slot_idx >= tail_parts {
+                    slot_idx -= tail_parts;
+                }
+                let x_off = slot_idx * FFT_LEN;
+                let h_off = t_idx * FFT_LEN;
+                let x_re = &self.fdl_re[x_off..x_off + FFT_LEN];
+                let x_im = &self.fdl_im[x_off..x_off + FFT_LEN];
+                let h_re = &self.h_tail_re[h_off..h_off + FFT_LEN];
+                let h_im = &self.h_tail_im[h_off..h_off + FFT_LEN];
+                for bin in 0..FFT_LEN {
+                    self.acc_re[bin] += x_re[bin] * h_re[bin] - x_im[bin] * h_im[bin];
+                    self.acc_im[bin] += x_re[bin] * h_im[bin] + x_im[bin] * h_re[bin];
+                }
+            }
+            tables.ifft_in_place(&mut self.acc_re, &mut self.acc_im);
+            for r in 0..PART_LEN {
+                self.tail_out_l[r] = flush_denormal(self.acc_re[PART_LEN + r]);
+            }
 
-        for r in 0..PART_LEN {
-            self.tail_out_l[r] = flush_denormal(self.acc_re[PART_LEN + r]);
-            self.tail_out_r[r] = flush_denormal(self.acc_im[PART_LEN + r]);
+            // Right channel
+            self.work_re[..PART_LEN].copy_from_slice(&self.prev_block_r);
+            self.work_re[PART_LEN..].copy_from_slice(&self.cur_block_r);
+            self.work_im.fill(0.0);
+            self.prev_block_r = self.cur_block_r;
+            tables.fft_in_place(&mut self.work_re, &mut self.work_im);
+            self.fdl_r_re[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_re);
+            self.fdl_r_im[head_off..head_off + FFT_LEN].copy_from_slice(&self.work_im);
+
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+            for t_idx in 0..tail_parts {
+                let mut slot_idx = fdl_head + t_idx;
+                if slot_idx >= tail_parts {
+                    slot_idx -= tail_parts;
+                }
+                let x_off = slot_idx * FFT_LEN;
+                let h_off = t_idx * FFT_LEN;
+                let x_re = &self.fdl_r_re[x_off..x_off + FFT_LEN];
+                let x_im = &self.fdl_r_im[x_off..x_off + FFT_LEN];
+                let h_re = &self.h_tail_r_re[h_off..h_off + FFT_LEN];
+                let h_im = &self.h_tail_r_im[h_off..h_off + FFT_LEN];
+                for bin in 0..FFT_LEN {
+                    self.acc_re[bin] += x_re[bin] * h_re[bin] - x_im[bin] * h_im[bin];
+                    self.acc_im[bin] += x_re[bin] * h_im[bin] + x_im[bin] * h_re[bin];
+                }
+            }
+            tables.ifft_in_place(&mut self.acc_re, &mut self.acc_im);
+            for r in 0..PART_LEN {
+                self.tail_out_r[r] = flush_denormal(self.acc_re[PART_LEN + r]);
+            }
         }
     }
 }
@@ -495,8 +620,9 @@ pub struct BodyConvolver {
     xfade_pos: f32,
     xfade_inc: f32,
 
-    // Pre-allocated internal resampling scratch buffer (zero heap allocs in `set_ir` / `initialize`!)
+    // Pre-allocated internal resampling scratch buffers (zero heap allocs in `set_ir` / `initialize`!)
     resample_scratch: Vec<f32>,
+    resample_scratch_r: Vec<f32>,
 }
 
 impl Default for BodyConvolver {
@@ -519,6 +645,7 @@ impl BodyConvolver {
             xfade_pos: 1.0,
             xfade_inc: 1.0 / (0.012 * sr),
             resample_scratch: vec![0.0; MAX_INTERNAL_TAPS],
+            resample_scratch_r: vec![0.0; MAX_INTERNAL_TAPS],
         }
     }
 
@@ -575,9 +702,10 @@ impl BodyConvolver {
             return;
         }
 
-        let src_len = ir.len.min(MAX_BODY_IR_TAPS);
+        let src_len = ir.len.min(ir.samples.len()).min(MAX_BODY_IR_TAPS);
         let src_sr = ir.sample_rate.clamp(8_000.0, 192_000.0);
         let src = &ir.samples[..src_len];
+        let src_r = ir.samples_r.as_deref();
 
         let target_slot = if self.enabled && self.slots[self.active_slot].has_energy {
             1 - self.active_slot
@@ -586,12 +714,11 @@ impl BodyConvolver {
         };
 
         if (src_sr - sr).abs() < 1.0 {
-            self.slots[target_slot].load_taps(src, &self.tables);
+            self.slots[target_slot].load_taps(src, src_r, &self.tables);
         } else {
             let out_len = ((src_len as f32 * sr / src_sr).round() as usize)
                 .clamp(16, MAX_INTERNAL_TAPS);
             let ratio = src_sr / sr;
-            // Scale by `src_sr / sr` so discrete sum `sum h[k] x[n-k]` preserves continuous |H(f)| across 44.1/48/96/192 kHz!
             let amp_scale = ratio;
             let max_idx = src_len - 1;
             for (i, dst) in self.resample_scratch.iter_mut().take(out_len).enumerate() {
@@ -599,10 +726,26 @@ impl BodyConvolver {
                 let i0 = (src_pos.floor() as usize).min(max_idx);
                 let i1 = (i0 + 1).min(max_idx);
                 let frac = src_pos - (i0 as f32);
-                let val = src[i0] + (src[i1] - src[i0]) * frac;
-                *dst = val * amp_scale;
+                *dst = (src[i0] + (src[i1] - src[i0]) * frac) * amp_scale;
             }
-            self.slots[target_slot].load_taps(&self.resample_scratch[..out_len], &self.tables);
+            let r_resampled = if let Some(sr_slice) = src_r {
+                let r_max = sr_slice.len().saturating_sub(1);
+                for (i, dst) in self.resample_scratch_r.iter_mut().take(out_len).enumerate() {
+                    let src_pos = (i as f32) * ratio;
+                    let i0 = (src_pos.floor() as usize).min(r_max);
+                    let i1 = (i0 + 1).min(r_max);
+                    let frac = src_pos - (i0 as f32);
+                    *dst = (sr_slice[i0] + (sr_slice[i1] - sr_slice[i0]) * frac) * amp_scale;
+                }
+                Some(&self.resample_scratch_r[..out_len])
+            } else {
+                None
+            };
+            self.slots[target_slot].load_taps(
+                &self.resample_scratch[..out_len],
+                r_resampled,
+                &self.tables,
+            );
         }
 
         if target_slot != self.active_slot {

@@ -16,8 +16,10 @@ use crate::dsp::wind::{
 };
 use crate::dsp::ActiveDspPatch;
 
-pub const PRESET_SCHEMA_VERSION: u32 = 2;
+pub const PRESET_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_BODY_IR_SAMPLE_RATE: u32 = 48_000;
+pub const MAX_LAYERS: usize = 3;
+pub const MAX_KEYSWITCHES: usize = 8;
 
 fn default_schema_version() -> u32 {
     PRESET_SCHEMA_VERSION
@@ -105,6 +107,186 @@ fn default_radiating_width_m() -> f32 {
 
 fn default_modal_mass_kg() -> f32 {
     0.22
+}
+
+fn default_bow_inharmonicity_b() -> f32 {
+    0.00015
+}
+
+fn default_bow_intrinsic_q() -> f32 {
+    1450.0
+}
+
+fn default_layer_mask() -> u8 {
+    0b111
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_midi_high() -> u8 {
+    127
+}
+
+/// Physical excitation / articulation mode switchable via MIDI keyswitches, DAW params, or UI pills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ArticulationMode {
+    // String family
+    Bow = 0,
+    Pluck = 1,
+    MalletStrike = 2,
+    SulPonticello = 3,
+    SulTasto = 4,
+    // Wind family
+    WindNormal = 5,
+    WindSoft = 6,
+    WindOverblow = 7,
+    WindMuted = 8,
+    // Modal / Plate / Singing Bowl family
+    PercMallet = 9,
+    PercHardStick = 10,
+    PercChoke = 11,
+    // Coupled Drum / Membrane family
+    DrumCenter = 12,
+    DrumEdge = 13,
+    DrumRimshot = 14,
+}
+
+impl ArticulationMode {
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Bow,
+            1 => Self::Pluck,
+            2 => Self::MalletStrike,
+            3 => Self::SulPonticello,
+            4 => Self::SulTasto,
+            5 => Self::WindNormal,
+            6 => Self::WindSoft,
+            7 => Self::WindOverblow,
+            8 => Self::WindMuted,
+            9 => Self::PercMallet,
+            10 => Self::PercHardStick,
+            11 => Self::PercChoke,
+            12 => Self::DrumCenter,
+            13 => Self::DrumEdge,
+            14 => Self::DrumRimshot,
+            _ => Self::Bow,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bow => "BOW",
+            Self::Pluck => "PLUCK",
+            Self::MalletStrike => "MALLET",
+            Self::SulPonticello => "PONTICELLO",
+            Self::SulTasto => "TASTO",
+            Self::WindNormal => "NORMAL",
+            Self::WindSoft => "SOFT",
+            Self::WindOverblow => "OVERBLOW",
+            Self::WindMuted => "MUTED",
+            Self::PercMallet => "MALLET",
+            Self::PercHardStick => "HARD STICK",
+            Self::PercChoke => "CHOKE",
+            Self::DrumCenter => "CENTER",
+            Self::DrumEdge => "EDGE",
+            Self::DrumRimshot => "RIMSHOT",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Bow => "BOW",
+            Self::Pluck => "PLK",
+            Self::MalletStrike => "MLT",
+            Self::SulPonticello => "PNT",
+            Self::SulTasto => "TST",
+            Self::WindNormal => "NRM",
+            Self::WindSoft => "SFT",
+            Self::WindOverblow => "OVB",
+            Self::WindMuted => "MUT",
+            Self::PercMallet => "MLT",
+            Self::PercHardStick => "STK",
+            Self::PercChoke => "CHK",
+            Self::DrumCenter => "CTR",
+            Self::DrumEdge => "EDG",
+            Self::DrumRimshot => "RIM",
+        }
+    }
+
+    pub fn default_for_kind(kind: InstrumentKind, is_hammer: bool, is_membrane: bool) -> Self {
+        match kind {
+            InstrumentKind::WindBore => Self::WindNormal,
+            InstrumentKind::BowedString => Self::Bow,
+            InstrumentKind::PluckedString => {
+                if is_hammer {
+                    Self::MalletStrike
+                } else {
+                    Self::Pluck
+                }
+            }
+            InstrumentKind::ModalPercussion => {
+                if is_membrane {
+                    Self::DrumCenter
+                } else {
+                    Self::PercMallet
+                }
+            }
+        }
+    }
+}
+
+/// MIDI keyswitch binding (base C0 = MIDI 24; shifted at runtime by `KeyswitchOctave`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyswitchEntry {
+    pub midi_note: u8,
+    pub mode: ArticulationMode,
+    #[serde(default)]
+    pub momentary: bool,
+    #[serde(default = "default_layer_mask")]
+    pub layer_mask: u8,
+}
+
+impl KeyswitchEntry {
+    pub fn defaults_for_kind(kind: InstrumentKind, is_membrane: bool) -> Vec<Self> {
+        match kind {
+            InstrumentKind::WindBore => vec![
+                Self { midi_note: 24, mode: ArticulationMode::WindNormal, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 25, mode: ArticulationMode::WindSoft, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 26, mode: ArticulationMode::WindOverblow, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 27, mode: ArticulationMode::WindMuted, momentary: false, layer_mask: 0b111 },
+            ],
+            InstrumentKind::BowedString | InstrumentKind::PluckedString => vec![
+                Self { midi_note: 24, mode: ArticulationMode::Bow, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 25, mode: ArticulationMode::Pluck, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 26, mode: ArticulationMode::MalletStrike, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 27, mode: ArticulationMode::SulPonticello, momentary: false, layer_mask: 0b111 },
+                Self { midi_note: 28, mode: ArticulationMode::SulTasto, momentary: false, layer_mask: 0b111 },
+            ],
+            InstrumentKind::ModalPercussion => {
+                if is_membrane {
+                    vec![
+                        Self { midi_note: 24, mode: ArticulationMode::DrumCenter, momentary: false, layer_mask: 0b111 },
+                        Self { midi_note: 25, mode: ArticulationMode::DrumEdge, momentary: false, layer_mask: 0b111 },
+                        Self { midi_note: 26, mode: ArticulationMode::DrumRimshot, momentary: false, layer_mask: 0b111 },
+                    ]
+                } else {
+                    vec![
+                        Self { midi_note: 24, mode: ArticulationMode::PercMallet, momentary: false, layer_mask: 0b111 },
+                        Self { midi_note: 25, mode: ArticulationMode::PercHardStick, momentary: false, layer_mask: 0b111 },
+                        Self { midi_note: 26, mode: ArticulationMode::PercChoke, momentary: true, layer_mask: 0b111 },
+                    ]
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,6 +438,37 @@ pub struct WindBorePreset {
     pub default_embouchure_hz: f32,
     #[serde(default, alias = "harmonicLockMode")]
     pub harmonic_lock_mode: bool,
+    // v3 Mesh exporter fields (all optional for v2 compatibility)
+    #[serde(default)]
+    pub native_exciter: Option<String>,
+    #[serde(default)]
+    pub bore_mode: Option<String>,
+    #[serde(default)]
+    pub non_tubular_kind: Option<String>,
+    #[serde(default)]
+    pub reflection_ir_f32_base64: Option<String>,
+    #[serde(default)]
+    pub reflection_ir_taps: usize,
+    #[serde(default)]
+    pub characteristic_impedance_z0: Option<f32>,
+    #[serde(default)]
+    pub brassiness: f32,
+    #[serde(default)]
+    pub tonehole_cutoff_hz: Option<f32>,
+    #[serde(default)]
+    pub reed_formant_q: Option<f32>,
+    #[serde(default)]
+    pub shunt_rad_scale: Option<f32>,
+    #[serde(default)]
+    pub reed_cutoff_hz: Option<f32>,
+    #[serde(default)]
+    pub reed_air_scale: Option<f32>,
+    #[serde(default)]
+    pub mouthpiece_cup_hz: Option<f32>,
+    #[serde(default)]
+    pub lip_q: Option<f32>,
+    #[serde(default)]
+    pub labium_length_m: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -436,6 +649,276 @@ pub struct PluckedStringPreset {
     pub fundamental_hz: f32,
     #[serde(default)]
     pub soundbox: Option<SoundboxPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveguide: Option<PluckWaveguidePreset>,
+}
+
+/// v3 time-domain plucked/hammered string waveguide configuration from Mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluckWaveguidePreset {
+    #[serde(default)]
+    pub excitation_type: String,
+    #[serde(default)]
+    pub pitch_hz: f32,
+    #[serde(default = "default_pluck_pos")]
+    pub pluck_pos: f32,
+    #[serde(default)]
+    pub polarization_angle_deg: f32,
+    #[serde(default)]
+    pub inharmonicity_b: f32,
+    #[serde(default = "default_bow_intrinsic_q")]
+    pub intrinsic_q: f32,
+    #[serde(default = "default_bow_brightness")]
+    pub material_brightness: f32,
+    #[serde(default = "default_one_f32")]
+    pub bridge_coupling: f32,
+    #[serde(default = "default_wave_impedance_z0")]
+    pub wave_impedance_z0: f32,
+    #[serde(default)]
+    pub pitch_droop_frac: f32,
+    #[serde(default = "default_one_f32")]
+    pub pitch_droop_scale: f32,
+    #[serde(default)]
+    pub action_height_mm: f32,
+    #[serde(default)]
+    pub pick_width_frac: f32,
+    #[serde(default = "default_one_f32")]
+    pub radiation_gain: f32,
+    #[serde(default)]
+    pub unison_detune_cents: f32,
+    #[serde(default)]
+    pub sympathetic_resonance: f32,
+    #[serde(default)]
+    pub hammer_contact_sec: Option<f32>,
+    #[serde(default)]
+    pub felt_hardness: Option<f32>,
+    #[serde(default)]
+    pub felt_hysteresis: Option<f32>,
+    #[serde(default)]
+    pub soundboard_bloom_ms: Option<f32>,
+    #[serde(default)]
+    pub hammer_knock_gain: Option<f32>,
+}
+
+/// Two-way bridge driving-point admittance mode (v3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BridgeAdmittanceModePreset {
+    pub freq_hz: f32,
+    pub q: f32,
+    pub admittance_gain: f32,
+    #[serde(default)]
+    pub mobility_m_per_ns: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BridgeAdmittancePreset {
+    #[serde(default)]
+    pub body_id: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub base_mobility_m_per_ns: f32,
+    #[serde(default)]
+    pub modes: Vec<BridgeAdmittanceModePreset>,
+}
+
+/// Per-string entry in a multi-string bank (piano, guitar, lyre, cello).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StringBankEntry {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub midi_note: u8,
+    pub fundamental_hz: f32,
+    pub material: StringMaterialId,
+    pub length_m: f32,
+    pub diameter_mm: f32,
+    pub tension_n: f32,
+    #[serde(default)]
+    pub inharmonicity_b: f32,
+    #[serde(default = "default_wave_impedance_z0")]
+    pub wave_impedance_z0: f32,
+}
+
+/// v3 membrane drum preset exported from Mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MembranePreset {
+    #[serde(default)]
+    pub material: String,
+    #[serde(default)]
+    pub shape: String,
+    #[serde(default)]
+    pub radius_m: f32,
+    #[serde(default)]
+    pub span_x_m: f32,
+    #[serde(default)]
+    pub span_y_m: f32,
+    #[serde(default)]
+    pub thickness_m: f32,
+    #[serde(default)]
+    pub tension_n_per_m: f32,
+    #[serde(default)]
+    pub areal_density_kg_m2: f32,
+    #[serde(default)]
+    pub wave_speed_mps: f32,
+    #[serde(default)]
+    pub mode_ratios: Vec<f32>,
+    #[serde(default)]
+    pub has_shell_cavity: bool,
+    #[serde(default)]
+    pub is_closed_kettle: bool,
+    #[serde(default)]
+    pub shell_volume_litres: f32,
+    #[serde(default)]
+    pub shell_helmholtz_hz: Option<f32>,
+    #[serde(default)]
+    pub snare_strainer_tension: f32,
+    #[serde(default = "default_one_f32")]
+    pub rimshot_sensitivity: f32,
+}
+
+/// v3 VK-Modal nonlinear plate / cymbal preset exported from Mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NonlinearPlatePreset {
+    #[serde(default = "default_one_f32")]
+    pub crash_sensitivity: f32,
+    #[serde(default)]
+    pub bloom_delay_ms: f32,
+    #[serde(default)]
+    pub pitch_glide_cents: f32,
+    #[serde(default)]
+    pub shimmer_mix: f32,
+    #[serde(default)]
+    pub arch_ratio: f32,
+}
+
+/// Lumped micro-material & boundary voicing defaults exported by Mesh v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoicingPreset {
+    #[serde(default)]
+    pub soundboard_wet_mix: f32,
+    #[serde(default = "default_one_f32")]
+    pub inharmonicity_scale: f32,
+    #[serde(default)]
+    pub felt_hardness: Option<f32>,
+    #[serde(default)]
+    pub felt_hysteresis: Option<f32>,
+    #[serde(default)]
+    pub soundboard_bloom_ms: Option<f32>,
+    #[serde(default)]
+    pub hammer_knock_gain: Option<f32>,
+    #[serde(default)]
+    pub polarization_angle_deg: Option<f32>,
+    #[serde(default)]
+    pub action_height_mm: Option<f32>,
+    #[serde(default)]
+    pub pluck_pos: Option<f32>,
+    #[serde(default)]
+    pub unison_detune_cents: Option<f32>,
+    #[serde(default)]
+    pub sympathetic_resonance: Option<f32>,
+    #[serde(default)]
+    pub bow_velocity_mps: Option<f32>,
+    #[serde(default)]
+    pub bow_force_n: Option<f32>,
+    #[serde(default)]
+    pub bow_beta: Option<f32>,
+    #[serde(default)]
+    pub vibrato_rate_hz: Option<f32>,
+    #[serde(default)]
+    pub vibrato_depth_cents: Option<f32>,
+    #[serde(default)]
+    pub brass_shock_steepening: Option<f32>,
+    #[serde(default)]
+    pub breath_kpa: Option<f32>,
+    #[serde(default)]
+    pub embouchure_hz: Option<f32>,
+    #[serde(default)]
+    pub vibrato_depth: Option<f32>,
+    #[serde(default)]
+    pub reed_stiffness: Option<f32>,
+    #[serde(default)]
+    pub breath_smoothing_ms: Option<f32>,
+    #[serde(default)]
+    pub snare_strainer_tension: Option<f32>,
+    #[serde(default)]
+    pub rimshot_sensitivity: Option<f32>,
+}
+
+/// Stackable sound layer configuration (Layers 2..3; Layer 1 is the root preset).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerPreset {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_one_f32")]
+    pub volume: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub transpose_semitones: i8,
+    #[serde(default)]
+    pub detune_cents: f32,
+    #[serde(default)]
+    pub key_low: u8,
+    #[serde(default = "default_midi_high")]
+    pub key_high: u8,
+    #[serde(default)]
+    pub vel_low: u8,
+    #[serde(default = "default_midi_high")]
+    pub vel_high: u8,
+    #[serde(alias = "instrumentKind")]
+    pub instrument_kind: InstrumentKind,
+    #[serde(default)]
+    pub wind: Option<WindBorePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bowed: Option<BowedStringPreset>,
+    #[serde(default)]
+    pub modal: Option<ModalBodyPreset>,
+    #[serde(default)]
+    pub string: Option<PluckedStringPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membrane: Option<MembranePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear_plate: Option<NonlinearPlatePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_admittance: Option<BridgeAdmittancePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bodyIr")]
+    pub body_ir: Option<BodyIrPayload>,
+}
+
+impl LayerPreset {
+    pub fn from_preset(preset: &MeshAcousticPreset, volume: f32, pan: f32, transpose: i8) -> Self {
+        Self {
+            enabled: true,
+            muted: false,
+            solo: false,
+            name: preset.name.clone(),
+            volume,
+            pan,
+            transpose_semitones: transpose,
+            detune_cents: 0.0,
+            key_low: 0,
+            key_high: 127,
+            vel_low: 0,
+            vel_high: 127,
+            instrument_kind: preset.instrument_kind,
+            wind: preset.wind.clone(),
+            bowed: preset.bowed.clone(),
+            modal: preset.modal.clone(),
+            string: preset.string.clone(),
+            membrane: preset.membrane.clone(),
+            nonlinear_plate: preset.nonlinear_plate.clone(),
+            bridge_admittance: preset.bridge_admittance.clone(),
+            body_ir: preset.body_ir.clone(),
+        }
+    }
 }
 
 /// Helmholtz / Schelleng bowed-string lutherie preset (`src/utils/stringAcoustics.ts` + `bowedCello.ts`).
@@ -452,6 +935,10 @@ pub struct BowedStringPreset {
     pub open_fundamental_hz: f32,
     #[serde(default = "default_wave_impedance_z0", alias = "waveImpedanceZ0")]
     pub wave_impedance_z0: f32,
+    #[serde(default = "default_bow_inharmonicity_b", alias = "inharmonicityB")]
+    pub inharmonicity_b: f32,
+    #[serde(default = "default_bow_intrinsic_q", alias = "intrinsicQ")]
+    pub intrinsic_q: f32,
     #[serde(default = "default_bow_brightness")]
     pub brightness: f32,
     #[serde(
@@ -499,6 +986,10 @@ impl BowedStringPreset {
 pub struct BodyIrPayload {
     #[serde(default = "default_body_ir_sample_rate", alias = "sampleRate")]
     pub sample_rate: u32,
+    #[serde(default)]
+    pub channels: Option<u8>,
+    #[serde(default)]
+    pub tap_count: Option<usize>,
     #[serde(default = "default_one_f32", alias = "radiationGain")]
     pub radiation_gain: f32,
     #[serde(default, alias = "bodyIrSig")]
@@ -511,6 +1002,12 @@ pub struct BodyIrPayload {
         alias = "bodyIrF32Base64"
     )]
     pub f32_base64: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "rightF32Base64"
+    )]
+    pub right_f32_base64: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -629,8 +1126,11 @@ impl BodyIrPayload {
             let clean = if s.is_finite() { s.clamp(-2.0, 2.0) } else { 0.0 };
             bytes.extend_from_slice(&clean.to_le_bytes());
         }
+        let tap_len = samples.len().min(MAX_BODY_IR_TAPS);
         Self {
             sample_rate: sample_rate.max(8_000),
+            channels: Some(1),
+            tap_count: Some(tap_len),
             radiation_gain: if radiation_gain.is_finite() {
                 radiation_gain.clamp(0.1, 4.0)
             } else {
@@ -638,6 +1138,7 @@ impl BodyIrPayload {
             },
             signature: signature.into(),
             f32_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            right_f32_base64: None,
             wav_base64: None,
             samples: Vec::new(),
         }
@@ -731,22 +1232,54 @@ impl BodyIrPayload {
         Ok(Vec::new())
     }
 
-    /// Resamples the decoded 3D Body IR to `target_sample_rate` (off-audio-thread!), scaling
-    /// amplitude by `src_sr / target_sr` when `target_sample_rate != sample_rate` so discrete
-    /// FIR convolution preserves exact `|H(f)|` across 44.1 / 48 / 96 kHz, while leaving 48 kHz
-    /// taps bit-exact (`1.0x`).
-    pub fn resampled_to(&self, target_sample_rate: f32, max_taps: usize) -> Result<Vec<f32>, String> {
-        let raw = self.decode_samples()?;
+    /// Decodes optional right-channel stereo IR (`right_f32_base64`) into sanitized `f32` taps.
+    pub fn decode_right_samples(&self) -> Result<Option<Vec<f32>>, String> {
+        let Some(b64) = &self.right_f32_base64 else {
+            return Ok(None);
+        };
+        let bytes = decode_clean_base64(b64)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if bytes.len() % 4 != 0 {
+            return Err(format!(
+                "Invalid body_ir right_f32_base64 byte length {} (not a multiple of 4)",
+                bytes.len()
+            ));
+        }
+        let (chunks, _) = bytes.as_chunks::<4>();
+        Ok(Some(
+            chunks
+                .iter()
+                .take(MAX_BODY_IR_TAPS)
+                .map(|&c| {
+                    let s = f32::from_le_bytes(c);
+                    if s.is_finite() {
+                        s.clamp(-2.0, 2.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    /// Resamples a decoded mono or stereo IR slice to `target_sample_rate`.
+    pub fn resample_slice_to(
+        raw: &[f32],
+        src_sample_rate: u32,
+        target_sample_rate: f32,
+        max_taps: usize,
+    ) -> Vec<f32> {
         let cap = max_taps.clamp(64, MAX_BODY_IR_TAPS);
         if raw.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let src_sr = (self.sample_rate.max(8_000)) as f32;
+        let src_sr = (src_sample_rate.max(8_000)) as f32;
         let dst_sr = target_sample_rate.clamp(8_000.0, 192_000.0);
         if (dst_sr - src_sr).abs() < 1.0 {
-            return Ok(raw.into_iter().take(cap).collect());
+            return raw.iter().copied().take(cap).collect();
         }
-
         let out_len = (((raw.len() as f32) * dst_sr / src_sr).round() as usize).clamp(64, cap);
         let ratio = src_sr / dst_sr;
         let dt_gain = ratio;
@@ -757,7 +1290,6 @@ impl BodyIrPayload {
             let i0 = (src_pos.floor() as usize).min(max_idx);
             let i1 = (i0 + 1).min(max_idx);
             let frac = src_pos - (i0 as f32);
-            // Catmull-Rom 4-point cubic interpolation for clean HF preservation at 44.1 / 96 kHz
             let ym1 = raw[i0.saturating_sub(1)];
             let y0 = raw[i0];
             let y1 = raw[i1];
@@ -769,7 +1301,33 @@ impl BodyIrPayload {
             let interp = ((c3 * frac + c2) * frac + c1) * frac + c0;
             out.push((interp * dt_gain).clamp(-2.0, 2.0));
         }
-        Ok(out)
+        out
+    }
+
+    /// Resamples the decoded 3D Body IR to `target_sample_rate` (off-audio-thread!).
+    pub fn resampled_to(&self, target_sample_rate: f32, max_taps: usize) -> Result<Vec<f32>, String> {
+        let raw = self.decode_samples()?;
+        Ok(Self::resample_slice_to(&raw, self.sample_rate, target_sample_rate, max_taps))
+    }
+
+    /// Resamples optional right-channel 3D Body IR to `target_sample_rate`.
+    pub fn resampled_right_to(
+        &self,
+        target_sample_rate: f32,
+        max_taps: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let Some(raw) = self.decode_right_samples()? else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self::resample_slice_to(
+            &raw,
+            self.sample_rate,
+            target_sample_rate,
+            max_taps,
+        )))
     }
 }
 
@@ -803,6 +1361,39 @@ pub struct MeshAcousticPreset {
     /// Optional 48 kHz 3D Vibro-Acoustic Impulse Response (`simulate3DVibroAcousticIR`).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "bodyIr")]
     pub body_ir: Option<BodyIrPayload>,
+    // v3 Mesh exporter & VST multi-layer / keyswitch fields
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membrane: Option<MembranePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear_plate: Option<NonlinearPlatePreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_bank: Vec<StringBankEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_admittance: Option<BridgeAdmittancePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voicing: Option<VoicingPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_articulation: Option<ArticulationMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyswitches: Vec<KeyswitchEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Layer 1 mixer settings (enabled, muted, solo, volume, pan, transpose).
+    #[serde(default = "default_true")]
+    pub layer1_enabled: bool,
+    #[serde(default)]
+    pub layer1_muted: bool,
+    #[serde(default)]
+    pub layer1_solo: bool,
+    #[serde(default = "default_one_f32")]
+    pub layer1_volume: f32,
+    #[serde(default)]
+    pub layer1_pan: f32,
+    #[serde(default)]
+    pub layer1_transpose: i8,
+    /// Optional extra stacked layers (Layer 2 & Layer 3; Layer 1 is the root preset).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_layers: Vec<LayerPreset>,
 }
 
 impl Default for MeshAcousticPreset {
@@ -975,80 +1566,169 @@ impl MeshAcousticPreset {
         self.to_active_dsp_patch_for_rate(48_000.0)
     }
 
-    /// Converts this preset into a fixed-capacity, zero-allocation `ActiveDspPatch`, resampling any
-    /// 3D Vibro-Acoustic `body_ir` cleanly off-audio-thread to `host_sample_rate`!
-    pub fn to_active_dsp_patch_for_rate(&self, host_sample_rate: f32) -> ActiveDspPatch {
-        let sr = host_sample_rate.clamp(8_000.0, 192_000.0);
-        let base_patch = match self.instrument_kind {
+    /// Returns the default articulation for this preset (explicit or family default).
+    pub fn effective_default_articulation(&self) -> ArticulationMode {
+        if let Some(a) = self.default_articulation {
+            return a;
+        }
+        let is_hammer = self
+            .string
+            .as_ref()
+            .and_then(|s| s.waveguide.as_ref())
+            .is_some_and(|w| w.excitation_type == "hammer");
+        ArticulationMode::default_for_kind(
+            self.instrument_kind,
+            is_hammer,
+            self.membrane.is_some(),
+        )
+    }
+
+    /// Returns active keyswitch bindings (explicit or family defaults).
+    pub fn effective_keyswitches(&self) -> Vec<KeyswitchEntry> {
+        if !self.keyswitches.is_empty() {
+            return self
+                .keyswitches
+                .iter()
+                .copied()
+                .take(MAX_KEYSWITCHES)
+                .collect();
+        }
+        KeyswitchEntry::defaults_for_kind(self.instrument_kind, self.membrane.is_some())
+    }
+
+    /// Converts a single layer's parameters into a real-time-safe `ActiveLayerPatch`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_layer_patch(
+        enabled: bool,
+        muted: bool,
+        solo: bool,
+        volume: f32,
+        pan: f32,
+        transpose_semitones: i8,
+        detune_cents: f32,
+        key_low: u8,
+        key_high: u8,
+        vel_low: u8,
+        vel_high: u8,
+        kind: InstrumentKind,
+        wind: Option<&WindBorePreset>,
+        bowed: Option<&BowedStringPreset>,
+        modal: Option<&ModalBodyPreset>,
+        string: Option<&PluckedStringPreset>,
+        bridge_admittance: Option<&BridgeAdmittancePreset>,
+        body_ir: Option<&BodyIrPayload>,
+        sr: f32,
+    ) -> crate::dsp::ActiveLayerPatch {
+        let mut base = match kind {
             InstrumentKind::WindBore => {
-                let Some(w) = &self.wind else {
-                    return ActiveDspPatch::clarinet();
-                };
-                let toneholes: Vec<DspToneholeSpec> = w
-                    .toneholes
-                    .iter()
-                    .map(|th| DspToneholeSpec {
-                        axial_fraction: th.axial_fraction,
-                        radius_mm: th.radius_mm,
-                        open_amount: th.open_amount,
-                    })
-                    .collect();
-                let (grid_f_min, grid_f_step, grid_mag_norm): (f32, f32, &[f32]) =
-                    if let Some(g) = &w.impedance_grid {
-                        (g.f_min, g.f_step, g.mag_norm.as_slice())
-                    } else {
-                        (55.0, 5.0, &[])
-                    };
-                ActiveDspPatch::from_wind_params(
-                    w.exciter.to_dsp(),
-                    w.bore_shape.to_dsp(),
-                    w.bell_cutoff_hz,
-                    w.mute_factor,
-                    w.breach_factor,
-                    w.length_m,
-                    &w.profile_radii_m,
-                    &toneholes,
-                    &w.resonant_modes_hz,
-                    &w.mode_impedance_peaks,
-                    grid_f_min,
-                    grid_f_step,
-                    grid_mag_norm,
-                    w.default_breath_kpa,
-                    w.harmonic_lock_mode,
-                )
-                .with_wind_embouchure(w.default_embouchure_hz)
+                if let Some(w) = wind {
+                    let toneholes: Vec<DspToneholeSpec> = w
+                        .toneholes
+                        .iter()
+                        .map(|th| DspToneholeSpec {
+                            axial_fraction: th.axial_fraction,
+                            radius_mm: th.radius_mm,
+                            open_amount: th.open_amount,
+                        })
+                        .collect();
+                    let (grid_f_min, grid_f_step, grid_mag_norm): (f32, f32, &[f32]) =
+                        if let Some(g) = &w.impedance_grid {
+                            (g.f_min, g.f_step, g.mag_norm.as_slice())
+                        } else {
+                            (55.0, 5.0, &[])
+                        };
+                    ActiveDspPatch::from_wind_params(
+                        w.exciter.to_dsp(),
+                        w.bore_shape.to_dsp(),
+                        w.bell_cutoff_hz,
+                        w.mute_factor,
+                        w.breach_factor,
+                        w.length_m,
+                        &w.profile_radii_m,
+                        &toneholes,
+                        &w.resonant_modes_hz,
+                        &w.mode_impedance_peaks,
+                        grid_f_min,
+                        grid_f_step,
+                        grid_mag_norm,
+                        w.default_breath_kpa,
+                        w.harmonic_lock_mode,
+                    )
+                    .with_wind_embouchure(w.default_embouchure_hz)
+                } else {
+                    ActiveDspPatch::clarinet()
+                }
             }
             InstrumentKind::BowedString => {
-                let Some(b) = &self.bowed else {
-                    return ActiveDspPatch::from_bowed_patch(BowedStringPatch::default());
+                let b_patch = if let Some(b) = bowed {
+                    let sb = b.soundbox.as_ref();
+                    BowedStringPatch {
+                        open_fundamental_hz: b.open_fundamental_hz.clamp(20.0, 2000.0),
+                        scale_length_m: b.length_m.clamp(0.12, 4.0),
+                        wave_impedance_z0: b.wave_impedance_z0.clamp(0.02, 5.0),
+                        brightness: b.brightness.clamp(0.05, 1.0),
+                        default_bow_velocity_mps: b.default_bow_velocity_mps.clamp(0.02, 1.5),
+                        default_bow_force_n: b.default_bow_force_n.clamp(0.02, 12.0),
+                        bow_beta: b.bow_beta.clamp(0.03, 0.5),
+                        bow_ribbon_width_m: b.bow_ribbon_width_m.clamp(0.0015, 0.04),
+                        has_soundbox: sb.is_some(),
+                        helmholtz_hz: sb.and_then(|s| s.helmholtz_hz).unwrap_or(0.0),
+                        helmholtz_q: sb.map(|s| s.helmholtz_q).unwrap_or(10.5),
+                        top_plate_hz: sb.map(|s| s.top_plate_hz).unwrap_or(186.5),
+                        body_mode_hz: sb.map(|s| s.body_mode_hz).unwrap_or(338.0),
+                        dipole_cancel_hz: sb.map(|s| s.dipole_cancel_hz).unwrap_or(768.0),
+                        dipole_cancel_db: sb.map(|s| s.dipole_cancel_db).unwrap_or(0.0),
+                        bridge_hill_hz: sb.map(|s| s.bridge_hill_hz).unwrap_or(2180.0),
+                        bridge_hill_gain_db: sb.map(|s| s.bridge_hill_gain_db).unwrap_or(0.0),
+                        radiation_gain: sb.map(|s| s.radiation_gain).unwrap_or(0.85),
+                    }
+                } else {
+                    BowedStringPatch::default()
                 };
-                let sb = b.soundbox.as_ref();
-                let bowed_patch = BowedStringPatch {
-                    open_fundamental_hz: b.open_fundamental_hz.clamp(20.0, 2000.0),
-                    scale_length_m: b.length_m.clamp(0.12, 1.50),
-                    wave_impedance_z0: b.wave_impedance_z0.clamp(0.02, 5.0),
-                    brightness: b.brightness.clamp(0.05, 1.0),
-                    default_bow_velocity_mps: b.default_bow_velocity_mps.clamp(0.02, 1.5),
-                    default_bow_force_n: b.default_bow_force_n.clamp(0.02, 12.0),
-                    bow_beta: b.bow_beta.clamp(0.03, 0.5),
-                    bow_ribbon_width_m: b.bow_ribbon_width_m.clamp(0.0015, 0.04),
-                    has_soundbox: sb.is_some(),
-                    helmholtz_hz: sb.and_then(|s| s.helmholtz_hz).unwrap_or(0.0),
-                    helmholtz_q: sb.map(|s| s.helmholtz_q).unwrap_or(10.5),
-                    top_plate_hz: sb.map(|s| s.top_plate_hz).unwrap_or(186.5),
-                    body_mode_hz: sb.map(|s| s.body_mode_hz).unwrap_or(338.0),
-                    dipole_cancel_hz: sb.map(|s| s.dipole_cancel_hz).unwrap_or(768.0),
-                    dipole_cancel_db: sb.map(|s| s.dipole_cancel_db).unwrap_or(0.0),
-                    bridge_hill_hz: sb.map(|s| s.bridge_hill_hz).unwrap_or(2180.0),
-                    bridge_hill_gain_db: sb.map(|s| s.bridge_hill_gain_db).unwrap_or(0.0),
-                    radiation_gain: sb.map(|s| s.radiation_gain).unwrap_or(0.85),
-                };
-                ActiveDspPatch::from_bowed_patch(bowed_patch)
+                // Also derive a realistic pizzicato/mallet modal bank from the bowed string so
+                // keyswitches (C#0 Pluck / D0 Mallet) sound physically coupled to the same corpus!
+                let f0 = b_patch.open_fundamental_hz;
+                let inharm_b = bowed.map(|b| b.inharmonicity_b.max(0.0)).unwrap_or(0.00015);
+                let pluck_pos = 0.22_f32;
+                let mut modes = Vec::with_capacity(14);
+                for n in 1..=12 {
+                    let nf = n as f32;
+                    let fn_hz = nf * f0 * (1.0 + inharm_b * nf * nf).sqrt();
+                    let comb = (nf * std::f32::consts::PI * pluck_pos).sin().abs();
+                    if comb >= 0.04 && fn_hz < 17_500.0 {
+                        modes.push(ModalModeSpec {
+                            freq_hz: fn_hz,
+                            gain: (comb / nf.powf(1.28)).min(1.0),
+                            decay_sec: (2.1 / nf.powf(0.85)).clamp(0.08, 3.8),
+                            fixed_body_mode: false,
+                        });
+                    }
+                }
+                if b_patch.has_soundbox && b_patch.helmholtz_hz > 20.0 {
+                    modes.push(ModalModeSpec {
+                        freq_hz: b_patch.helmholtz_hz,
+                        gain: 0.24,
+                        decay_sec: 0.09,
+                        fixed_body_mode: true,
+                    });
+                }
+                let mut patch = ActiveDspPatch::from_bowed_patch(b_patch);
+                let derived_modal = ActiveDspPatch::from_modal_params(
+                    true,
+                    f0,
+                    DspModalRegime::Tube,
+                    0.0009,
+                    bowed.map(|b| b.brightness).unwrap_or(0.56),
+                    bowed.map(|b| b.intrinsic_q).unwrap_or(1150.0),
+                    &modes,
+                );
+                patch.modal = derived_modal.modal;
+                patch
             }
             InstrumentKind::ModalPercussion | InstrumentKind::PluckedString => {
-                let is_pluck = self.instrument_kind == InstrumentKind::PluckedString
-                    || self.modal.as_ref().is_some_and(|m| m.is_pluck);
-                if let Some(m) = &self.modal {
+                let is_pluck = kind == InstrumentKind::PluckedString
+                    || modal.is_some_and(|m| m.is_pluck);
+                let mut patch = if let Some(m) = modal {
                     let modes: Vec<ModalModeSpec> = m
                         .modes
                         .iter()
@@ -1076,7 +1756,7 @@ impl MeshAcousticPreset {
                         &m.raw_mode_qs,
                         &m.mode_vectors,
                     )
-                } else if let Some(s) = &self.string {
+                } else if let Some(s) = string {
                     let f0 = s.fundamental_hz.clamp(20.0, 4000.0);
                     let b = s.inharmonicity_b.max(0.0);
                     let pluck_pos = s.pluck_pos.clamp(0.05, 0.5);
@@ -1121,15 +1801,47 @@ impl MeshAcousticPreset {
                     )
                 } else {
                     ActiveDspPatch::plucked_string()
+                };
+                // Also populate bowed patch from plucked string so C0 Bow keyswitch works on guitars/lyres!
+                if let Some(s) = string {
+                    let sb = s.soundbox.as_ref();
+                    patch.bowed = BowedStringPatch {
+                        open_fundamental_hz: s.fundamental_hz.clamp(20.0, 2000.0),
+                        scale_length_m: s.length_m.clamp(0.12, 4.0),
+                        wave_impedance_z0: s
+                            .waveguide
+                            .as_ref()
+                            .map(|w| w.wave_impedance_z0)
+                            .unwrap_or(0.28)
+                            .clamp(0.02, 5.0),
+                        brightness: s.material.intrinsic_brightness(),
+                        default_bow_velocity_mps: 0.30,
+                        default_bow_force_n: 0.85,
+                        bow_beta: 0.10,
+                        bow_ribbon_width_m: 0.009,
+                        has_soundbox: sb.is_some(),
+                        helmholtz_hz: sb.and_then(|x| x.helmholtz_hz).unwrap_or(0.0),
+                        helmholtz_q: sb.map(|x| x.helmholtz_q).unwrap_or(10.5),
+                        top_plate_hz: sb.map(|x| x.top_plate_hz).unwrap_or(186.5),
+                        body_mode_hz: sb.map(|x| x.body_mode_hz).unwrap_or(338.0),
+                        dipole_cancel_hz: sb.map(|x| x.dipole_cancel_hz).unwrap_or(768.0),
+                        dipole_cancel_db: sb.map(|x| x.dipole_cancel_db).unwrap_or(0.0),
+                        bridge_hill_hz: sb.map(|x| x.bridge_hill_hz).unwrap_or(2180.0),
+                        bridge_hill_gain_db: sb.map(|x| x.bridge_hill_gain_db).unwrap_or(0.0),
+                        radiation_gain: sb.map(|x| x.radiation_gain).unwrap_or(0.85),
+                    };
                 }
+                patch
             }
         };
 
-        if let Some(ir) = self.effective_body_ir() {
-            if let Ok(resampled) = ir.resampled_to(sr, MAX_BODY_IR_TAPS) {
-                if !resampled.is_empty() {
-                    return base_patch.with_body_ir(
-                        &resampled,
+        if let Some(ir) = body_ir.filter(|ir| ir.tap_count_hint() > 0) {
+            if let Ok(resampled_l) = ir.resampled_to(sr, MAX_BODY_IR_TAPS) {
+                if !resampled_l.is_empty() {
+                    let resampled_r = ir.resampled_right_to(sr, MAX_BODY_IR_TAPS).ok().flatten();
+                    base = base.with_stereo_body_ir(
+                        &resampled_l,
+                        resampled_r.as_deref(),
                         sr,
                         ir.radiation_gain,
                         ir.signature_hash(),
@@ -1137,7 +1849,165 @@ impl MeshAcousticPreset {
                 }
             }
         }
-        base_patch
+
+        let mut string_wg = crate::dsp::StringWaveguidePatch::default_cremonese_cello();
+        if let Some(b) = bowed {
+            string_wg.open_fundamental_hz = b.open_fundamental_hz.clamp(20.0, 2000.0);
+            string_wg.scale_length_m = b.length_m.clamp(0.12, 4.0);
+            string_wg.wave_impedance_z0 = b.wave_impedance_z0.clamp(0.02, 5.0);
+            string_wg.inharmonicity_b = b.inharmonicity_b.clamp(0.0, 0.02);
+            string_wg.intrinsic_q = b.intrinsic_q.clamp(60.0, 5000.0);
+            string_wg.material_brightness = b.brightness.clamp(0.05, 1.0);
+            string_wg.default_bow_velocity_mps = b.default_bow_velocity_mps.clamp(0.02, 1.5);
+            string_wg.default_bow_force_n = b.default_bow_force_n.clamp(0.02, 12.0);
+            string_wg.bow_beta = b.bow_beta.clamp(0.03, 0.5);
+            string_wg.bow_ribbon_width_m = b.bow_ribbon_width_m.clamp(0.0015, 0.04);
+        } else if let Some(s) = string {
+            string_wg.bridge_mode_count = 0;
+            string_wg.open_fundamental_hz = s.fundamental_hz.clamp(20.0, 2000.0);
+            string_wg.scale_length_m = s.length_m.clamp(0.12, 4.0);
+            string_wg.inharmonicity_b = s.inharmonicity_b.clamp(0.0, 0.02);
+            string_wg.pluck_pos = s.pluck_pos.clamp(0.04, 0.48);
+            string_wg.material_brightness = s.material.intrinsic_brightness();
+            if let Some(wg) = &s.waveguide {
+                string_wg.wave_impedance_z0 = wg.wave_impedance_z0.clamp(0.02, 5.0);
+                string_wg.intrinsic_q = wg.intrinsic_q.clamp(60.0, 5000.0);
+                string_wg.material_brightness = wg.material_brightness.clamp(0.05, 1.0);
+                string_wg.bridge_coupling = wg.bridge_coupling.clamp(0.0, 1.0);
+                string_wg.polarization_angle_rad =
+                    (wg.polarization_angle_deg.clamp(0.0, 90.0)).to_radians();
+                string_wg.action_height_mm = wg.action_height_mm.clamp(0.2, 25.0);
+                string_wg.pick_width_frac = wg.pick_width_frac.clamp(0.002, 0.12);
+                string_wg.pitch_droop_scale = wg.pitch_droop_scale.clamp(0.0, 4.0);
+                string_wg.unison_detune_ratio =
+                    (2.0_f32.powf(wg.unison_detune_cents.clamp(0.0, 15.0) / 1200.0) - 1.0)
+                        .clamp(0.0, 0.012);
+                string_wg.sympathetic_resonance = wg.sympathetic_resonance.clamp(0.0, 1.0);
+                if let Some(fh) = wg.felt_hardness {
+                    string_wg.felt_hardness = fh.clamp(0.3, 2.2);
+                }
+                if let Some(fhyst) = wg.felt_hysteresis {
+                    string_wg.felt_hysteresis = fhyst.clamp(0.0, 0.003);
+                }
+                if let Some(bloom) = wg.soundboard_bloom_ms {
+                    string_wg.soundboard_bloom_ms = bloom.clamp(2.0, 45.0);
+                }
+                if let Some(kg) = wg.hammer_knock_gain {
+                    string_wg.hammer_knock_gain = kg.clamp(0.0, 0.05);
+                }
+            }
+        }
+
+        if let Some(ba) = bridge_admittance {
+            let count = ba.modes.len().min(crate::dsp::MAX_BRIDGE_MODES);
+            if count > 0 {
+                string_wg.bridge_mode_count = count;
+                for (i, m) in ba.modes.iter().take(count).enumerate() {
+                    string_wg.bridge_modes[i] = crate::dsp::BridgeModeSpec {
+                        freq_hz: m.freq_hz,
+                        q: m.q,
+                        admittance_gain: m.admittance_gain,
+                    };
+                }
+            }
+        }
+
+        crate::dsp::ActiveLayerPatch {
+            enabled,
+            muted,
+            solo,
+            volume: volume.clamp(0.0, 2.0),
+            pan: pan.clamp(-1.0, 1.0),
+            transpose_semitones: transpose_semitones.clamp(-24, 24),
+            detune_cents: detune_cents.clamp(-50.0, 50.0),
+            key_low: key_low.min(127),
+            key_high: key_high.min(127),
+            vel_low: vel_low.min(127),
+            vel_high: vel_high.min(127),
+            kind: base.kind,
+            wind: base.wind,
+            bowed: base.bowed,
+            string_wg,
+            modal: base.modal,
+            body_ir: base.body_ir,
+        }
+    }
+
+    /// Converts this preset into a fixed-capacity, zero-allocation `ActiveDspPatch`, resampling any
+    /// 3D Vibro-Acoustic `body_ir` cleanly off-audio-thread to `host_sample_rate`!
+    pub fn to_active_dsp_patch_for_rate(&self, host_sample_rate: f32) -> ActiveDspPatch {
+        let sr = host_sample_rate.clamp(8_000.0, 192_000.0);
+        let layer0 = Self::build_layer_patch(
+            self.layer1_enabled,
+            self.layer1_muted,
+            self.layer1_solo,
+            self.layer1_volume,
+            self.layer1_pan,
+            self.layer1_transpose,
+            0.0,
+            0,
+            127,
+            0,
+            127,
+            self.instrument_kind,
+            self.wind.as_ref(),
+            self.bowed.as_ref(),
+            self.modal.as_ref(),
+            self.string.as_ref(),
+            self.bridge_admittance.as_ref(),
+            self.effective_body_ir(),
+            sr,
+        );
+
+        let mut layers = [
+            layer0.clone(),
+            crate::dsp::ActiveLayerPatch::disabled(),
+            crate::dsp::ActiveLayerPatch::disabled(),
+        ];
+
+        for (slot_offset, extra) in self.extra_layers.iter().take(MAX_LAYERS - 1).enumerate() {
+            layers[slot_offset + 1] = Self::build_layer_patch(
+                extra.enabled,
+                extra.muted,
+                extra.solo,
+                extra.volume,
+                extra.pan,
+                extra.transpose_semitones,
+                extra.detune_cents,
+                extra.key_low,
+                extra.key_high,
+                extra.vel_low,
+                extra.vel_high,
+                extra.instrument_kind,
+                extra.wind.as_ref(),
+                extra.bowed.as_ref(),
+                extra.modal.as_ref(),
+                extra.string.as_ref(),
+                extra.bridge_admittance.as_ref(),
+                extra.body_ir.as_ref(),
+                sr,
+            );
+        }
+
+        let ks_vec = self.effective_keyswitches();
+        let mut keyswitches = [None; MAX_KEYSWITCHES];
+        let mut ks_count = 0usize;
+        for ks in ks_vec.into_iter().take(MAX_KEYSWITCHES) {
+            keyswitches[ks_count] = Some(ks);
+            ks_count += 1;
+        }
+
+        ActiveDspPatch {
+            kind: layer0.kind,
+            wind: layer0.wind,
+            bowed: layer0.bowed,
+            modal: layer0.modal,
+            body_ir: layer0.body_ir,
+            layers,
+            default_articulation: self.effective_default_articulation(),
+            keyswitches,
+            keyswitch_count: ks_count,
+        }
     }
 }
 

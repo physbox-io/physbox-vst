@@ -37,10 +37,10 @@ use nih_plug_egui::egui::{
 use nih_plug_egui::resizable_window::ResizableWindow;
 use nih_plug_egui::{create_egui_editor, EguiState};
 
-use crate::params::{MeshPluginParams, SharedPluginState};
+use crate::params::{KeyswitchOctave, MeshPluginParams, SharedPluginState};
 use crate::preset::{
-    factory_presets, BoreShape, InstrumentKind, MeshAcousticPreset, ModalRegime, StringMaterialId,
-    WindExciter,
+    factory_presets, BoreShape, InstrumentKind, LayerPreset, MeshAcousticPreset, ModalRegime,
+    StringMaterialId, WindExciter,
 };
 
 use self::acoustics_plot::{
@@ -67,8 +67,8 @@ use self::theme::{
     ACCENT_ROSE, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-pub const DEFAULT_EDITOR_WIDTH: u32 = 980;
-pub const DEFAULT_EDITOR_HEIGHT: u32 = 650;
+pub const DEFAULT_EDITOR_WIDTH: u32 = 1040;
+pub const DEFAULT_EDITOR_HEIGHT: u32 = 690;
 
 pub fn default_state() -> Arc<EguiState> {
     EguiState::from_size(DEFAULT_EDITOR_WIDTH, DEFAULT_EDITOR_HEIGHT)
@@ -823,50 +823,82 @@ impl EditorGuiState {
         neon_frame_tex: Option<TextureId>,
         middle_h: f32,
     ) {
-        let deck_h = 158.0_f32;
-        let stage_h = (middle_h - deck_h - 18.0).max(175.0);
+        let deck_h = 162.0_f32;
+        let stage_h = (middle_h - deck_h - 14.0).clamp(175.0, 228.0);
+        let full_w = ui.available_width().max(540.0);
+        let stack_w = (full_w * 0.44).clamp(320.0, 445.0);
+        let hero_w = (full_w - stack_w - 12.0).max(260.0);
 
-        ui.vertical(|ui| {
-            // 1. Clean Hero 3D Instrument Glass Bay with optical 9-slice neon tube glow
-            if let Some(ref model) = self.cached_ui {
-                let tel = build_viewport_telemetry(model);
-                show_hero_instrument_stage(
-                    ui,
-                    ctx,
-                    &mut self.texture_cache,
-                    rev,
-                    preview_png_base64,
-                    &tel,
-                    accent,
-                    glow_tex,
-                    neon_frame_tex,
-                    live_energy,
-                    active_voices,
-                    time_sec,
-                    stage_h,
-                );
-            }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    // 1. Side-by-side Hero 3D Instrument Glass Bay + 3-Layer Stack Mixer
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(hero_w, stage_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                if let Some(ref model) = self.cached_ui {
+                                    let tel = build_viewport_telemetry(model);
+                                    show_hero_instrument_stage(
+                                        ui,
+                                        ctx,
+                                        &mut self.texture_cache,
+                                        rev,
+                                        preview_png_base64,
+                                        &tel,
+                                        accent,
+                                        glow_tex,
+                                        neon_frame_tex,
+                                        live_energy,
+                                        active_voices,
+                                        time_sec,
+                                        stage_h,
+                                    );
+                                }
+                            },
+                        );
 
-            ui.add_space(16.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(stack_w, stage_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_three_layer_stack_panel(
+                                    ui,
+                                    &self.shared,
+                                    accent,
+                                    neon_frame_tex,
+                                    stack_w,
+                                    stage_h,
+                                );
+                            },
+                        );
+                    });
 
-            // 2. Tactile Hardware Hero Control Deck: clean matte carbon (zero competing neon box!)
-            let macro_mode = self
-                .cached_ui
-                .as_ref()
-                .map(|m| m.macro_mode)
-                .unwrap_or(MacroUiMode::WindBore);
-            draw_hero_play_deck(
-                ui,
-                &self.params,
-                setter,
-                macro_mode,
-                accent,
-                live_energy,
-                knob_cap_tex,
-                glow_tex,
-                neon_frame_tex,
-            );
-        });
+                    ui.add_space(10.0);
+
+                    // 2. Articulation / Keyswitch Bar + Tactile Hardware Hero Control Deck
+                    let macro_mode = self
+                        .cached_ui
+                        .as_ref()
+                        .map(|m| m.macro_mode)
+                        .unwrap_or(MacroUiMode::WindBore);
+                    draw_hero_play_deck(
+                        ui,
+                        &self.params,
+                        &self.shared,
+                        setter,
+                        macro_mode,
+                        accent,
+                        live_energy,
+                        knob_cap_tex,
+                        glow_tex,
+                        neon_frame_tex,
+                    );
+                });
+            });
     }
 
     /// Full-width Lab View: large draggable Acoustics Plot on top, full-width Editable Physics bar
@@ -1253,12 +1285,309 @@ fn draw_top_header_bar(
     );
 }
 
+/// 3-Layer Sound Stack mixer panel matching the v3 neon carbon design.
+fn draw_three_layer_stack_panel(
+    ui: &mut Ui,
+    shared: &Arc<SharedPluginState>,
+    accent: InstrumentAccent,
+    neon_frame_tex: Option<TextureId>,
+    panel_w: f32,
+    panel_h: f32,
+) {
+    let preset = shared.preset();
+    let factories = factory_presets();
+    let layer_colors = [ACCENT_CYAN, ACCENT_AMBER, ACCENT_ROSE];
+
+    let inner_w = (panel_w - 18.0).max(260.0);
+    let card_resp = studio_card().show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.set_min_height((panel_h - 18.0).max(150.0));
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("3-LAYER STACK")
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .strong()
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let active_count = (if preset.layer1_enabled { 1 } else { 0 })
+                    + preset.extra_layers.iter().filter(|l| l.enabled).count();
+                ui.label(
+                    RichText::new(format!("{active_count}/3 ACTIVE"))
+                        .font(FontId::new(9.5, FontFamily::Monospace))
+                        .color(accent.primary),
+                );
+            });
+        });
+        ui.add_space(3.0);
+
+        // Render Layers 0, 1, 2
+        for layer_idx in 0..3 {
+            let col = layer_colors[layer_idx];
+            let (enabled, muted, solo, name, kind_tag, mut vol_pct, mut pan_pct, mut trans) =
+                if layer_idx == 0 {
+                    (
+                        preset.layer1_enabled,
+                        preset.layer1_muted,
+                        preset.layer1_solo,
+                        preset.name.clone(),
+                        short_kind_tag(preset.instrument_kind),
+                        preset.layer1_volume * 100.0,
+                        preset.layer1_pan * 100.0,
+                        preset.layer1_transpose as i32,
+                    )
+                } else if let Some(extra) = preset.extra_layers.get(layer_idx - 1) {
+                    (
+                        extra.enabled,
+                        extra.muted,
+                        extra.solo,
+                        extra.name.clone(),
+                        short_kind_tag(extra.instrument_kind),
+                        extra.volume * 100.0,
+                        extra.pan * 100.0,
+                        extra.transpose_semitones as i32,
+                    )
+                } else {
+                    (
+                        false,
+                        false,
+                        false,
+                        "+ Add Layer...".to_string(),
+                        "EMPTY",
+                        65.0,
+                        if layer_idx == 1 { -18.0 } else { 22.0 },
+                        0,
+                    )
+                };
+
+            let row_frame = egui::Frame::NONE
+                .fill(if enabled {
+                    Color32::from_rgba_unmultiplied(18, 22, 28, 225)
+                } else {
+                    Color32::from_rgba_unmultiplied(14, 16, 20, 160)
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if enabled {
+                        with_alpha(col, 110)
+                    } else {
+                        Color32::from_rgb(42, 44, 52)
+                    },
+                ))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 4));
+
+            row_frame.show(ui, |ui| {
+                ui.set_min_width((inner_w - 18.0).max(220.0));
+                ui.vertical(|ui| {
+                    // Top sub-row: Power LED + Layer # + Preset Picker + Engine Badge
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let led_btn = egui::Button::new(
+                            RichText::new(format!("{}", layer_idx + 1))
+                                .font(FontId::new(10.0, FontFamily::Monospace))
+                                .strong()
+                                .color(if enabled { Color32::BLACK } else { TEXT_MUTED }),
+                        )
+                        .fill(if enabled {
+                            col
+                        } else {
+                            Color32::from_rgb(36, 38, 44)
+                        })
+                        .min_size(Vec2::new(18.0, 18.0));
+                        if ui
+                            .add(led_btn)
+                            .on_hover_text("Enable / disable this sound layer")
+                            .clicked()
+                        {
+                            shared.mutate_preset(|cur| {
+                                if layer_idx == 0 {
+                                    cur.layer1_enabled = !cur.layer1_enabled;
+                                } else {
+                                    let slot = layer_idx - 1;
+                                    if slot < cur.extra_layers.len() {
+                                        cur.extra_layers[slot].enabled =
+                                            !cur.extra_layers[slot].enabled;
+                                    } else if let Some(first) = factories.get(4).or_else(|| factories.first()) {
+                                        while cur.extra_layers.len() <= slot {
+                                            let mut lp = LayerPreset::from_preset(first, 0.58, if layer_idx == 1 { -0.18 } else { 0.22 }, 0);
+                                            lp.enabled = cur.extra_layers.len() == slot;
+                                            cur.extra_layers.push(lp);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        let combo_w = (inner_w - 135.0).clamp(95.0, 195.0);
+                        ComboBox::from_id_salt(("layer_preset_combo", layer_idx))
+                            .width(combo_w)
+                            .selected_text(
+                                RichText::new(&name)
+                                    .font(FontId::new(10.5, FontFamily::Proportional))
+                                    .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            )
+                            .show_ui(ui, |ui| {
+                                for fp in factories {
+                                    if ui.selectable_label(fp.name == name, &fp.name).clicked() {
+                                        shared.load_preset_into_layer(layer_idx, fp);
+                                    }
+                                }
+                            });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(kind_tag)
+                                    .font(FontId::new(8.5, FontFamily::Monospace))
+                                    .strong()
+                                    .color(if enabled { col } else { TEXT_MUTED }),
+                            );
+                        });
+                    });
+
+                    // Bottom sub-row: Vol % + Pan + Transpose + M / S
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new("Vol").size(9.5).color(TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut vol_pct)
+                                    .range(0.0..=200.0)
+                                    .speed(1.0)
+                                    .suffix("%")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            let v = (vol_pct * 0.01).clamp(0.0, 2.0);
+                            shared.mutate_preset(|cur| {
+                                if layer_idx == 0 {
+                                    cur.layer1_volume = v;
+                                } else if let Some(ex) = cur.extra_layers.get_mut(layer_idx - 1) {
+                                    ex.volume = v;
+                                }
+                            });
+                        }
+
+                        ui.label(RichText::new("Pan").size(9.5).color(TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut pan_pct)
+                                    .range(-100.0..=100.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            let p = (pan_pct * 0.01).clamp(-1.0, 1.0);
+                            shared.mutate_preset(|cur| {
+                                if layer_idx == 0 {
+                                    cur.layer1_pan = p;
+                                } else if let Some(ex) = cur.extra_layers.get_mut(layer_idx - 1) {
+                                    ex.pan = p;
+                                }
+                            });
+                        }
+
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut trans)
+                                    .range(-24..=24)
+                                    .speed(0.2)
+                                    .suffix(" st"),
+                            )
+                            .changed()
+                        {
+                            let t = trans.clamp(-24, 24) as i8;
+                            shared.mutate_preset(|cur| {
+                                if layer_idx == 0 {
+                                    cur.layer1_transpose = t;
+                                } else if let Some(ex) = cur.extra_layers.get_mut(layer_idx - 1) {
+                                    ex.transpose_semitones = t;
+                                }
+                            });
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let s_btn = egui::Button::new(
+                                RichText::new("S")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(if solo { Color32::BLACK } else { TEXT_MUTED }),
+                            )
+                            .fill(if solo {
+                                ACCENT_AMBER
+                            } else {
+                                Color32::from_rgb(28, 30, 36)
+                            })
+                            .min_size(Vec2::new(20.0, 18.0));
+                            if ui.add(s_btn).on_hover_text("Solo layer").clicked() {
+                                shared.mutate_preset(|cur| {
+                                    if layer_idx == 0 {
+                                        cur.layer1_solo = !cur.layer1_solo;
+                                    } else if let Some(ex) = cur.extra_layers.get_mut(layer_idx - 1) {
+                                        ex.solo = !ex.solo;
+                                    }
+                                });
+                            }
+
+                            let m_btn = egui::Button::new(
+                                RichText::new("M")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(if muted { Color32::WHITE } else { TEXT_MUTED }),
+                            )
+                            .fill(if muted {
+                                ACCENT_ROSE
+                            } else {
+                                Color32::from_rgb(28, 30, 36)
+                            })
+                            .min_size(Vec2::new(20.0, 18.0));
+                            if ui.add(m_btn).on_hover_text("Mute layer").clicked() {
+                                shared.mutate_preset(|cur| {
+                                    if layer_idx == 0 {
+                                        cur.layer1_muted = !cur.layer1_muted;
+                                    } else if let Some(ex) = cur.extra_layers.get_mut(layer_idx - 1) {
+                                        ex.muted = !ex.muted;
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(3.0);
+        }
+    });
+    paint_neon_frame_9slice(
+        ui.painter(),
+        neon_frame_tex,
+        card_resp.response.rect,
+        10,
+        accent.primary,
+        0.22,
+    );
+}
+
+fn short_kind_tag(kind: InstrumentKind) -> &'static str {
+    match kind {
+        InstrumentKind::WindBore => "WIND",
+        InstrumentKind::BowedString => "STRING",
+        InstrumentKind::PluckedString => "PLUCK",
+        InstrumentKind::ModalPercussion => "MODAL",
+    }
+}
+
 /// Boutique hardware hero control deck for the clean `Play` front face:
-/// 4 big knurled aluminum knobs (Drive, Tone, Character, Space) + compact Release & Output trims.
+/// Articulation / Keyswitch pill bar + 4 big knurled aluminum knobs + compact Release & Output trims.
 #[allow(clippy::too_many_arguments)]
 fn draw_hero_play_deck(
     ui: &mut Ui,
     params: &MeshPluginParams,
+    shared: &Arc<SharedPluginState>,
     setter: &ParamSetter<'_>,
     macro_mode: MacroUiMode,
     accent: InstrumentAccent,
@@ -1268,19 +1597,108 @@ fn draw_hero_play_deck(
     neon_frame_tex: Option<TextureId>,
 ) {
     let labels = MacroKnobLabels::for_mode(macro_mode);
+    let preset = shared.preset();
+    let active_art = shared.active_articulation();
+    let keyswitches = preset.effective_keyswitches();
+    let ks_oct = params.current_keyswitch_octave();
+    let ks_offset = ks_oct.semitone_offset();
 
     let deck_resp = studio_card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.set_min_height(130.0);
+        ui.set_min_height(140.0);
+
+        // Articulation / Keyswitch Pill Bar
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("ARTICULATION / KEYSWITCH")
+                    .font(FontId::new(9.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+            for ks in &keyswitches {
+                let is_active = active_art == ks.mode;
+                let note_prefix = if let Some(off) = ks_offset {
+                    let n = (ks.midi_note as i16 + off).clamp(0, 127) as u8;
+                    format!("[{}] ", midi_note_name(n))
+                } else {
+                    String::new()
+                };
+                let pill_label = format!("{note_prefix}{}", ks.mode.label());
+                let pill_col = if ks.momentary {
+                    ACCENT_ROSE
+                } else {
+                    accent.primary
+                };
+                let btn = egui::Button::new(
+                    RichText::new(pill_label)
+                        .font(FontId::new(9.5, FontFamily::Monospace))
+                        .strong()
+                        .color(if is_active {
+                            Color32::WHITE
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+                .fill(if is_active {
+                    with_alpha(pill_col, 72)
+                } else {
+                    Color32::from_rgba_unmultiplied(22, 24, 30, 215)
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if is_active {
+                        pill_col
+                    } else {
+                        Color32::from_rgb(52, 54, 62)
+                    },
+                ))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(Vec2::new(48.0, 21.0));
+
+                if ui.add(btn).clicked() {
+                    shared.audition_queue.push_set_articulation(ks.mode);
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ComboBox::from_id_salt("ks_octave_combo")
+                    .width(74.0)
+                    .selected_text(
+                        RichText::new(format!("KS: {}", ks_oct.short_label()))
+                            .font(FontId::new(9.5, FontFamily::Monospace))
+                            .color(ACCENT_AMBER),
+                    )
+                    .show_ui(ui, |ui| {
+                        for opt in [
+                            KeyswitchOctave::C0,
+                            KeyswitchOctave::CMinus1,
+                            KeyswitchOctave::C1,
+                            KeyswitchOctave::Off,
+                        ] {
+                            if ui
+                                .selectable_label(ks_oct == opt, format!("KS: {}", opt.short_label()))
+                                .clicked()
+                            {
+                                setter.begin_set_parameter(&params.keyswitch_octave);
+                                setter.set_parameter(&params.keyswitch_octave, opt);
+                                setter.end_set_parameter(&params.keyswitch_octave);
+                                params.host_set_keyswitch_octave(opt);
+                            }
+                        }
+                    });
+            });
+        });
+        ui.add_space(4.0);
+
         let avail_w = ui.available_width();
-        let hero_d = 68.0_f32;
-        let trim_d = 50.0_f32;
+        let hero_d = 56.0_f32;
+        let trim_d = 42.0_f32;
         let hero_w = hero_d + 36.0;
         let trim_w = trim_d + 24.0;
-        let content_w = 4.0 * hero_w + 2.0 * trim_w + 2.0; // 4 hero + 2 trim + divider
-        let gap = ((avail_w - content_w - 32.0) / 6.0).clamp(8.0, 44.0);
-        let total_row_w = content_w + 6.0 * gap;
-        let side_pad = ((avail_w - total_row_w) * 0.5).max(8.0);
+        let content_w = 4.0 * hero_w + 3.0 * trim_w + 2.0; // 4 hero + 3 trim + divider
+        let gap = ((avail_w - content_w - 28.0) / 7.0).clamp(6.0, 34.0);
+        let total_row_w = content_w + 7.0 * gap;
+        let side_pad = ((avail_w - total_row_w) * 0.5).max(6.0);
 
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1351,6 +1769,20 @@ fn draw_hero_play_deck(
                     Pos2::new(div_rect.center().x, div_rect.bottom() - 8.0),
                 ],
                 egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 72, 80, 125)),
+            );
+
+            ui.add(
+                MacroKnob::new(
+                    &params.vibrato_depth,
+                    setter,
+                    labels.vibrato_depth,
+                    ACCENT_CYAN,
+                )
+                .with_diameter(trim_d)
+                .with_cap_texture(knob_cap_tex)
+                .with_glow_texture(glow_tex)
+                .with_hint(labels.hint_vibrato_depth)
+                .with_norm_override(params.host_norm(&params.vibrato_depth)),
             );
 
             ui.add(
@@ -1967,27 +2399,35 @@ fn draw_macro_knobs_card(
         });
         ui.add_space(4.0);
 
-        // Single full-width 8-knob row when window is wide enough, or clean 2x4 if narrow!
-        let lab_d = 46.0_f32;
-        let knob_w = (lab_d + 24.0).max(70.0);
-        let single_row = inner_w >= 8.0 * knob_w + 7.0 * 6.0;
+        // Single full-width 9-knob row when window is wide enough, or clean 5+4 if narrow!
+        let lab_d = 42.0_f32;
+        let knob_w = (lab_d + 24.0).max(66.0);
+        let all_nine = [
+            (&params.attack_ms, labels.attack_ms, ACCENT_AMBER, labels.hint_attack_ms),
+            (&params.release_ms, labels.release_ms, ACCENT_EMERALD, labels.hint_release_ms),
+            (&params.vibrato_depth, labels.vibrato_depth, ACCENT_CYAN, labels.hint_vibrato_depth),
+            (
+                &params.vibrato_rate_hz,
+                "Vib Rate",
+                ACCENT_CYAN,
+                "Vibrato LFO speed (0.5 Hz to 14.0 Hz)",
+            ),
+            (&params.breath_drive, labels.breath_drive, accent.primary, labels.hint_breath_drive),
+            (&params.embouchure_brightness, labels.embouchure_brightness, accent.secondary, labels.hint_embouchure_brightness),
+            (&params.bell_damping, labels.bell_damping, ACCENT_VIOLET, labels.hint_bell_damping),
+            (&params.reverb_mix, labels.reverb_mix, ACCENT_VIOLET, labels.hint_reverb_mix),
+            (&params.master_gain, labels.master_gain, ACCENT_EMERALD, labels.hint_master_gain),
+        ];
+        let single_row = inner_w >= 9.0 * knob_w + 8.0 * 4.0;
 
         if single_row {
-            let spacing_x = ((inner_w - 8.0 * knob_w) / 7.0).clamp(6.0, 26.0);
-            let side_pad = ((inner_w - (8.0 * knob_w + 7.0 * spacing_x)) * 0.5).max(0.0);
+            let spacing_x = ((inner_w - 9.0 * knob_w) / 8.0).clamp(4.0, 22.0);
+            let side_pad = ((inner_w - (9.0 * knob_w + 8.0 * spacing_x)) * 0.5).max(0.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(side_pad);
                 ui.spacing_mut().item_spacing.x = spacing_x;
-                for (p, lbl, col, hint) in [
-                    (&params.attack_ms, labels.attack_ms, ACCENT_AMBER, labels.hint_attack_ms),
-                    (&params.release_ms, labels.release_ms, ACCENT_EMERALD, labels.hint_release_ms),
-                    (&params.vibrato_depth, labels.vibrato_depth, ACCENT_CYAN, labels.hint_vibrato_depth),
-                    (&params.breath_drive, labels.breath_drive, accent.primary, labels.hint_breath_drive),
-                    (&params.embouchure_brightness, labels.embouchure_brightness, accent.secondary, labels.hint_embouchure_brightness),
-                    (&params.bell_damping, labels.bell_damping, ACCENT_VIOLET, labels.hint_bell_damping),
-                    (&params.reverb_mix, labels.reverb_mix, ACCENT_VIOLET, labels.hint_reverb_mix),
-                    (&params.master_gain, labels.master_gain, ACCENT_EMERALD, labels.hint_master_gain),
-                ] {
+                for (p, lbl, col, hint) in all_nine {
                     ui.add(
                         MacroKnob::new(p, setter, lbl, col)
                             .with_diameter(lab_d)
@@ -1999,26 +2439,15 @@ fn draw_macro_knobs_card(
                 }
             });
         } else {
-            let spacing_x = ((inner_w - 4.0 * knob_w) / 3.0).clamp(4.0, 28.0);
-            let side_pad = ((inner_w - (4.0 * knob_w + 3.0 * spacing_x)) * 0.5).max(0.0);
-            for row in [
-                [
-                    (&params.attack_ms, labels.attack_ms, ACCENT_AMBER, labels.hint_attack_ms),
-                    (&params.release_ms, labels.release_ms, ACCENT_EMERALD, labels.hint_release_ms),
-                    (&params.vibrato_depth, labels.vibrato_depth, ACCENT_CYAN, labels.hint_vibrato_depth),
-                    (&params.master_gain, labels.master_gain, ACCENT_EMERALD, labels.hint_master_gain),
-                ],
-                [
-                    (&params.breath_drive, labels.breath_drive, accent.primary, labels.hint_breath_drive),
-                    (&params.embouchure_brightness, labels.embouchure_brightness, accent.secondary, labels.hint_embouchure_brightness),
-                    (&params.bell_damping, labels.bell_damping, ACCENT_VIOLET, labels.hint_bell_damping),
-                    (&params.reverb_mix, labels.reverb_mix, ACCENT_VIOLET, labels.hint_reverb_mix),
-                ],
-            ] {
+            for slice in [&all_nine[0..5], &all_nine[5..9]] {
+                let n = slice.len() as f32;
+                let spacing_x = ((inner_w - n * knob_w) / (n - 1.0).max(1.0)).clamp(4.0, 28.0);
+                let side_pad = ((inner_w - (n * knob_w + (n - 1.0) * spacing_x)) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(side_pad);
                     ui.spacing_mut().item_spacing.x = spacing_x;
-                    for (p, lbl, col, hint) in row {
+                    for &(p, lbl, col, hint) in slice {
                         ui.add(
                             MacroKnob::new(p, setter, lbl, col)
                                 .with_diameter(lab_d)
@@ -2244,6 +2673,8 @@ mod tests {
                 tension_n: 69.8,
                 open_fundamental_hz: 98.0,
                 wave_impedance_z0: 0.38,
+                inharmonicity_b: 0.00015,
+                intrinsic_q: 1450.0,
                 brightness: 0.55,
                 default_bow_velocity_mps: 0.30,
                 default_bow_force_n: force_n,
@@ -2271,12 +2702,30 @@ mod tests {
             string: None,
             body_ir: Some(BodyIrPayload {
                 sample_rate: 48_000,
+                channels: Some(1),
+                tap_count: Some(samples.len()),
                 radiation_gain: 1.28,
                 signature: "test_ir_sig".to_string(),
                 f32_base64: None,
+                right_f32_base64: None,
                 wav_base64: None,
                 samples: samples.clone(),
             }),
+            membrane: None,
+            nonlinear_plate: None,
+            string_bank: Vec::new(),
+            bridge_admittance: None,
+            voicing: None,
+            default_articulation: None,
+            keyswitches: Vec::new(),
+            tags: Vec::new(),
+            layer1_enabled: true,
+            layer1_muted: false,
+            layer1_solo: false,
+            layer1_volume: 1.0,
+            layer1_pan: 0.0,
+            layer1_transpose: 0,
+            extra_layers: Vec::new(),
         };
 
         // 1. Flautando regime (very light bow force < F_min) on Steel

@@ -144,6 +144,10 @@ impl Renderer {
                 AuditionEvent::NoteOn { note, velocity } => self.dsp.note_on(note, velocity, macros),
                 AuditionEvent::NoteOff { note } => self.dsp.note_off(note, macros),
                 AuditionEvent::AllNotesOff => self.dsp.control_change(123, 0.0, macros),
+                AuditionEvent::SetArticulation { mode } => {
+                    self.dsp
+                        .set_articulation(crate::preset::ArticulationMode::from_u8(mode));
+                }
             }
         }
         while let Some((status, d1, d2)) = self.midi.pop() {

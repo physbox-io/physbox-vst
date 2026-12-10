@@ -77,6 +77,10 @@ impl MeshAcousticPlugin {
                 AuditionEvent::AllNotesOff => {
                     self.dsp.control_change(123, 0.0, macros);
                 }
+                AuditionEvent::SetArticulation { mode } => {
+                    self.dsp
+                        .set_articulation(crate::preset::ArticulationMode::from_u8(mode));
+                }
             }
         }
     }

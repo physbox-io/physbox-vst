@@ -12,9 +12,72 @@ use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
 
 use crate::dsp::{ActiveDspPatch, DspMacroParams, DspTelemetry};
-use crate::preset::{factory_presets, MeshAcousticPreset};
+use crate::preset::{factory_presets, ArticulationMode, LayerPreset, MeshAcousticPreset};
 
 const AUDITION_RING_CAP: usize = 64;
+
+/// Keyswitch base octave selector (Scientific pitch C4 = 60: C0 = 12, C1 = 24, C2 = 36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
+pub enum KeyswitchOctave {
+    #[name = "Off"]
+    Off,
+    #[name = "C0 (12)"]
+    CMinus1,
+    #[name = "C1 (24)"]
+    C0,
+    #[name = "C2 (36)"]
+    C1,
+}
+
+impl KeyswitchOctave {
+    /// Returns the MIDI semitone offset relative to base C1 (24), or `None` when disabled.
+    #[inline]
+    pub fn semitone_offset(self) -> Option<i16> {
+        match self {
+            Self::Off => None,
+            Self::CMinus1 => Some(-12),
+            Self::C0 => Some(0),
+            Self::C1 => Some(12),
+        }
+    }
+
+    pub fn base_note(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::CMinus1 => Some(12),
+            Self::C0 => Some(24),
+            Self::C1 => Some(36),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::CMinus1 => "C0",
+            Self::C0 => "C1",
+            Self::C1 => "C2",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::CMinus1,
+            2 => Self::C0,
+            3 => Self::C1,
+            _ => Self::C0,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::CMinus1 => 1,
+            Self::C0 => 2,
+            Self::C1 => 3,
+        }
+    }
+}
 
 /// Event sent lock-free from the on-screen GUI / QWERTY audition keyboard to `Plugin::process()`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,6 +85,7 @@ pub enum AuditionEvent {
     NoteOn { note: u8, velocity: f32 },
     NoteOff { note: u8 },
     AllNotesOff,
+    SetArticulation { mode: u8 },
 }
 
 /// Lock-free single-producer (GUI) / single-consumer (audio thread) ring buffer for MIDI auditioning.
@@ -73,6 +137,11 @@ impl AuditionQueue {
         self.push_raw(3_u32 << 16)
     }
 
+    pub fn push_set_articulation(&self, mode: ArticulationMode) -> bool {
+        let packed = (4_u32 << 16) | ((mode.to_u8() as u32) << 8);
+        self.push_raw(packed)
+    }
+
     #[inline]
     pub fn pop(&self) -> Option<AuditionEvent> {
         let r = self.read_idx.load(Ordering::Relaxed);
@@ -92,6 +161,7 @@ impl AuditionQueue {
             }),
             2 => Some(AuditionEvent::NoteOff { note }),
             3 => Some(AuditionEvent::AllNotesOff),
+            4 => Some(AuditionEvent::SetArticulation { mode: note }),
             _ => None,
         }
     }
@@ -103,6 +173,9 @@ pub struct SharedPluginState {
     /// Pre-converted zero-allocation DSP patch (with `body_ir` resampled to `host_sample_rate`)
     /// so `Plugin::process()` never allocates on preset swap!
     pub active_patch: RwLock<ActiveDspPatch>,
+    /// Keeps the previous patch's `Arc<BodyIrPatch>` alive off the audio thread until the next swap
+    /// so `DspEngine::set_patch()` never deallocates on the audio thread.
+    pub prev_patch: RwLock<Option<ActiveDspPatch>>,
     pub preset_json_raw: RwLock<String>,
     pub preset_source: RwLock<String>,
     pub last_preset_error: RwLock<Option<String>>,
@@ -118,6 +191,7 @@ pub struct SharedPluginState {
     pub breath_kpa_bits: AtomicU32,
     pub peak_l_bits: AtomicU32,
     pub peak_r_bits: AtomicU32,
+    pub active_articulation: AtomicU8,
 
     // Lock-free GUI / QWERTY -> DSP audition mini-keyboard queue
     pub audition_queue: AuditionQueue,
@@ -134,11 +208,13 @@ impl SharedPluginState {
         let default_sr = 48_000.0_f32;
         let initial = factory_presets().first().cloned().unwrap_or_default();
         let patch = initial.to_active_dsp_patch_for_rate(default_sr);
+        let default_art = patch.default_articulation.to_u8();
         let raw_json = initial.to_pretty_json().unwrap_or_default();
         let source = format!("Factory: {}", initial.name);
         Self {
             current_preset: RwLock::new(Arc::new(initial)),
             active_patch: RwLock::new(patch),
+            prev_patch: RwLock::new(None),
             preset_json_raw: RwLock::new(raw_json),
             preset_source: RwLock::new(source),
             last_preset_error: RwLock::new(None),
@@ -152,6 +228,7 @@ impl SharedPluginState {
             breath_kpa_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
+            active_articulation: AtomicU8::new(default_art),
             audition_queue: AuditionQueue::new(),
         }
     }
@@ -176,7 +253,8 @@ impl SharedPluginState {
         if (sr - prev).abs() > 0.5 {
             let current = self.preset();
             let rebuilt = current.to_active_dsp_patch_for_rate(sr);
-            *self.active_patch.write() = rebuilt;
+            let old = std::mem::replace(&mut *self.active_patch.write(), rebuilt);
+            *self.prev_patch.write() = Some(old);
             self.preset_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -206,7 +284,11 @@ impl SharedPluginState {
         let label = source_label.unwrap_or_else(|| preset.name.clone());
         let arc_preset = Arc::new(preset);
 
-        *self.active_patch.write() = next_patch;
+        self.active_articulation
+            .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
+
+        let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
+        *self.prev_patch.write() = Some(old);
         *self.current_preset.write() = arc_preset;
         *self.preset_json_raw.write() = raw_json;
         *self.preset_source.write() = label;
@@ -226,7 +308,11 @@ impl SharedPluginState {
         let raw_json = edited.to_pretty_json().unwrap_or_default();
         let arc_preset = Arc::new(edited);
 
-        *self.active_patch.write() = next_patch;
+        self.active_articulation
+            .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
+
+        let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
+        *self.prev_patch.write() = Some(old);
         *self.current_preset.write() = arc_preset;
         *self.preset_json_raw.write() = raw_json;
         *self.last_preset_error.write() = None;
@@ -293,6 +379,36 @@ impl SharedPluginState {
             .store(tel.peak_l.to_bits(), Ordering::Relaxed);
         self.peak_r_bits
             .store(tel.peak_r.to_bits(), Ordering::Relaxed);
+        self.active_articulation
+            .store(tel.active_articulation.to_u8(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn active_articulation(&self) -> ArticulationMode {
+        ArticulationMode::from_u8(self.active_articulation.load(Ordering::Relaxed))
+    }
+
+    /// Loads any preset into Layer 2 (`layer_idx == 1`) or Layer 3 (`layer_idx == 2`),
+    /// or replaces Layer 1 (`layer_idx == 0`) while keeping existing extra layers intact!
+    pub fn load_preset_into_layer(&self, layer_idx: usize, source: &MeshAcousticPreset) -> u64 {
+        self.mutate_preset(|cur| {
+            if layer_idx == 0 {
+                let extra = cur.extra_layers.clone();
+                let mut next = source.clone();
+                next.extra_layers = extra;
+                *cur = next;
+            } else if layer_idx <= 2 {
+                let slot = layer_idx - 1;
+                while cur.extra_layers.len() <= slot {
+                    let mut blank = LayerPreset::from_preset(source, 0.65, 0.0, 0);
+                    blank.enabled = false;
+                    cur.extra_layers.push(blank);
+                }
+                let pan = if layer_idx == 1 { -0.18 } else { 0.22 };
+                let vol = if layer_idx == 1 { 0.62 } else { 0.45 };
+                cur.extra_layers[slot] = LayerPreset::from_preset(source, vol, pan, 0);
+            }
+        })
     }
 
     #[inline]
@@ -387,6 +503,9 @@ pub struct MeshPluginParams {
     #[id = "vibrato_depth"]
     pub vibrato_depth: FloatParam,
 
+    #[id = "vibrato_rate_hz"]
+    pub vibrato_rate_hz: FloatParam,
+
     #[id = "reverb_mix"]
     pub reverb_mix: FloatParam,
 
@@ -399,10 +518,24 @@ pub struct MeshPluginParams {
     #[id = "key_noise"]
     pub key_noise: BoolParam,
 
+    #[id = "keyswitch_octave"]
+    pub keyswitch_octave: EnumParam<KeyswitchOctave>,
+
+    #[id = "layer_1_vol"]
+    pub layer_1_vol: FloatParam,
+
+    #[id = "layer_2_vol"]
+    pub layer_2_vol: FloatParam,
+
+    #[id = "layer_3_vol"]
+    pub layer_3_vol: FloatParam,
+
     /// Standalone-host normalized overrides (NaN bits = unset). Not a DAW parameter.
-    host_norm: [AtomicU32; 8],
+    host_norm: [AtomicU32; 12],
     /// Standalone-host override for `key_noise` (`0 = unset, 1 = false, 2 = true`).
     host_key_noise: AtomicU8,
+    /// Standalone-host override for `keyswitch_octave` (`0 = unset, 1..=4 = variant + 1`).
+    host_keyswitch_octave: AtomicU8,
 }
 
 impl MeshPluginParams {
@@ -412,6 +545,7 @@ impl MeshPluginParams {
             preset_json: PersistedPresetField::new(shared),
             host_norm: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             host_key_noise: AtomicU8::new(0),
+            host_keyswitch_octave: AtomicU8::new(0),
 
             master_gain: FloatParam::new(
                 "Master Gain",
@@ -470,6 +604,19 @@ impl MeshPluginParams {
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
 
+            vibrato_rate_hz: FloatParam::new(
+                "Vibrato Rate",
+                5.5,
+                FloatRange::Skewed {
+                    min: 0.5,
+                    max: 14.0,
+                    factor: FloatRange::skew_factor(-0.6),
+                },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0))
+            .with_step_size(0.1)
+            .with_unit(" Hz"),
+
             reverb_mix: FloatParam::new(
                 "Studio Room",
                 0.14,
@@ -507,10 +654,42 @@ impl MeshPluginParams {
             .with_unit(" ms"),
 
             key_noise: BoolParam::new("Key / Mech Noise", false),
+
+            keyswitch_octave: EnumParam::new("Keyswitch Octave", KeyswitchOctave::C0),
+
+            layer_1_vol: FloatParam::new(
+                "Layer 1 Volume",
+                1.0,
+                FloatRange::Linear { min: 0.0, max: 2.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(15.0))
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+
+            layer_2_vol: FloatParam::new(
+                "Layer 2 Volume",
+                1.0,
+                FloatRange::Linear { min: 0.0, max: 2.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(15.0))
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+
+            layer_3_vol: FloatParam::new(
+                "Layer 3 Volume",
+                1.0,
+                FloatRange::Linear { min: 0.0, max: 2.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(15.0))
+            .with_unit(" %")
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
         }
     }
 
-    fn float_params(&self) -> [&FloatParam; 8] {
+    fn float_params(&self) -> [&FloatParam; 12] {
         [
             &self.master_gain,
             &self.breath_drive,
@@ -520,6 +699,10 @@ impl MeshPluginParams {
             &self.reverb_mix,
             &self.attack_ms,
             &self.release_ms,
+            &self.vibrato_rate_hz,
+            &self.layer_1_vol,
+            &self.layer_2_vol,
+            &self.layer_3_vol,
         ]
     }
 
@@ -547,6 +730,21 @@ impl MeshPluginParams {
     pub fn host_set_key_noise(&self, on: bool) {
         self.host_key_noise
             .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub fn host_set_keyswitch_octave(&self, oct: KeyswitchOctave) {
+        self.host_keyswitch_octave
+            .store(oct.to_u8() + 1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn current_keyswitch_octave(&self) -> KeyswitchOctave {
+        let raw = self.host_keyswitch_octave.load(Ordering::Relaxed);
+        if raw >= 1 {
+            KeyswitchOctave::from_u8(raw - 1)
+        } else {
+            self.keyswitch_octave.value()
+        }
     }
 
     #[inline]
@@ -596,11 +794,18 @@ impl MeshPluginParams {
             embouchure_brightness: self.embouchure_brightness.smoothed.next(),
             bell_damping_scale: self.bell_damping.smoothed.next(),
             vibrato_depth: self.vibrato_depth.smoothed.next(),
+            vibrato_rate_hz: self.vibrato_rate_hz.smoothed.next(),
             reverb_mix: self.reverb_mix.smoothed.next(),
             attack_sec: self.attack_ms.smoothed.next() * 0.001,
             release_sec: self.release_ms.smoothed.next() * 0.001,
             pitch_bend_range_semitones: 2.0,
             key_noise: self.current_key_noise(),
+            keyswitch_offset: self.current_keyswitch_octave().semitone_offset(),
+            layer_vols: [
+                self.layer_1_vol.smoothed.next(),
+                self.layer_2_vol.smoothed.next(),
+                self.layer_3_vol.smoothed.next(),
+            ],
         }
     }
 
@@ -612,11 +817,18 @@ impl MeshPluginParams {
             embouchure_brightness: self.current_plain(2),
             bell_damping_scale: self.current_plain(3),
             vibrato_depth: self.current_plain(4),
+            vibrato_rate_hz: self.current_plain(8),
             reverb_mix: self.current_plain(5),
             attack_sec: self.current_plain(6) * 0.001,
             release_sec: self.current_plain(7) * 0.001,
             pitch_bend_range_semitones: 2.0,
             key_noise: self.current_key_noise(),
+            keyswitch_offset: self.current_keyswitch_octave().semitone_offset(),
+            layer_vols: [
+                self.current_plain(9),
+                self.current_plain(10),
+                self.current_plain(11),
+            ],
         }
     }
 }

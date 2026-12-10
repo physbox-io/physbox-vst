@@ -456,12 +456,16 @@ pub struct ModalSynthVoice {
 
     use_body_ir: bool,
     is_pluck_voice: bool,
+    regime: ModalRegime,
 
     last_pitch_mult: f32,
     vib_phase: f32,
+    vib_drift_phase: f32,
     vib_rate_hz: f32,
     ctrl_counter: u8,
+    cup_filter: Biquad,
 
+    base_pan: f32,
     pan_l: f32,
     pan_r: f32,
 }
@@ -496,10 +500,14 @@ impl ModalSynthVoice {
                 .wrapping_add((voice_index as u32).wrapping_mul(0x85EB_CA6B)),
             use_body_ir: false,
             is_pluck_voice: false,
+            regime: ModalRegime::Bar,
             last_pitch_mult: 1.0,
             vib_phase: (voice_index as f32) * 0.61,
+            vib_drift_phase: (voice_index as f32) * 0.37,
             vib_rate_hz: 5.1 + (voice_index % 4) as f32 * 0.18,
             ctrl_counter: 0,
+            cup_filter: Biquad::new(),
+            base_pan: 0.0,
             pan_l: 0.707,
             pan_r: 0.707,
         }
@@ -525,6 +533,7 @@ impl ModalSynthVoice {
         self.pulse_total_samples = 0;
         self.ir_pulse_gain = 0.0;
         self.pulse_lp.reset();
+        self.cup_filter.reset();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,6 +574,8 @@ impl ModalSynthVoice {
         self.age_samples = 0;
         self.use_body_ir = has_body_ir;
         self.is_pluck_voice = patch.is_pluck;
+        self.regime = patch.regime;
+        self.cup_filter.reset();
 
         let sr = self.sample_rate;
         let nyquist_guard = 0.48 * sr;
@@ -831,6 +842,7 @@ impl ModalSynthVoice {
         self.partial_count = p_idx;
 
         let note_pan = (((note as f32) - 64.0) / 48.0).clamp(-1.0, 1.0) * patch.pan_spread;
+        self.base_pan = note_pan;
         let angle = (note_pan + 1.0) * (PI * 0.25);
         self.pan_l = angle.cos();
         self.pan_r = angle.sin();
@@ -864,17 +876,82 @@ impl ModalSynthVoice {
         }
     }
 
+    #[inline]
+    pub fn set_vibrato_rate(&mut self, rate_hz: f32) {
+        let base = rate_hz.clamp(0.5, 14.0);
+        let detune = 1.0 + ((self.note % 4) as f32 - 1.5) * 0.018;
+        self.vib_rate_hz = base * detune;
+    }
+
     pub fn update_modulation(&mut self, pitch_bend_mult: f32, vibrato_depth: f32) {
         if !self.active {
             return;
         }
         let sr = self.sample_rate;
-        let vib = if vibrato_depth > 1.0e-4 {
-            1.0 + (TAU * self.vib_phase).sin() * 0.0045 * vibrato_depth.clamp(0.0, 1.5)
+        let vm = vibrato_depth.clamp(0.0, 1.5);
+        let phi = TAU * self.vib_phase;
+        let vib_sin = phi.sin();
+
+        // Physical pitch modulation ONLY applies to flexible strings (`is_pluck_voice`),
+        // never to rigid struck bars, tubes, plates, or 3D solid blocks!
+        let vib_pitch = if self.is_pluck_voice && vm > 1.0e-4 {
+            // Left-hand fretted/stopped string tension vibrato:
+            // natural 45 ms onset bloom + asymmetric sharp-biased bend (+38 / -12 cents at 100%)
+            let age_sec = (self.age_samples as f32) / sr;
+            let bloom = if age_sec >= 0.045 {
+                ((age_sec - 0.045) / 0.150).min(1.0)
+            } else {
+                0.0
+            };
+            let drift = (TAU * self.vib_drift_phase).sin();
+            let asym = 0.72 * (0.5 * (1.0 - phi.cos())) - 0.22 * (0.5 * (1.0 + phi.cos()));
+            1.0 + asym * (1.0 + 0.08 * drift) * 0.029 * vm.powf(1.2) * bloom
         } else {
             1.0
         };
-        let mult = (pitch_bend_mult * vib).clamp(0.25, 4.0);
+
+        // Update acoustic cupping / wah-cavity filter for Plates & arbitrary 3D solid Blocks
+        if !self.is_pluck_voice
+            && matches!(self.regime, ModalRegime::Plate | ModalRegime::Block)
+            && vm > 1.0e-4
+        {
+            let depth_n = vm.min(1.2);
+            let sweep = 0.5 + 0.5 * vib_sin;
+            let (fc, q, db) = match self.regime {
+                ModalRegime::Plate => (
+                    620.0 + 1550.0 * sweep,
+                    1.35,
+                    4.8 * depth_n,
+                ),
+                ModalRegime::Block => (
+                    380.0 + 1150.0 * sweep,
+                    1.65,
+                    6.2 * depth_n,
+                ),
+                _ => (900.0, 1.2, 0.0),
+            };
+            self.cup_filter.set_peaking(fc.clamp(120.0, sr * 0.42), q, db, sr);
+        }
+
+        // Update stereo radiation-lobe rotation for rigid percussion (vibraphone vane / swinging chime / plate / block)
+        if !self.is_pluck_voice && vm > 1.0e-4 {
+            let lobe_width = match self.regime {
+                ModalRegime::Bar | ModalRegime::ArchedBar => 0.08,
+                ModalRegime::Tube => 0.34,
+                ModalRegime::Plate => 0.28,
+                ModalRegime::Block => 0.20,
+            };
+            let eff_pan = (self.base_pan + lobe_width * vm.min(1.2) * vib_sin).clamp(-0.95, 0.95);
+            let angle = (eff_pan + 1.0) * (PI * 0.25);
+            self.pan_l = angle.cos();
+            self.pan_r = angle.sin();
+        } else {
+            let angle = (self.base_pan + 1.0) * (PI * 0.25);
+            self.pan_l = angle.cos();
+            self.pan_r = angle.sin();
+        }
+
+        let mult = (pitch_bend_mult * vib_pitch).clamp(0.25, 4.0);
         if (mult - self.last_pitch_mult).abs() < 1.0e-5 {
             return;
         }
@@ -915,7 +992,17 @@ impl ModalSynthVoice {
         self.age_samples = self.age_samples.wrapping_add(1);
         let sr = self.sample_rate;
 
-        self.vib_phase += self.vib_rate_hz / sr;
+        let drift_rate = 0.68 + (self.note % 4) as f32 * 0.16;
+        self.vib_drift_phase += drift_rate / sr;
+        if self.vib_drift_phase >= 1.0 {
+            self.vib_drift_phase -= 1.0;
+        }
+        let rate_scale = if self.is_pluck_voice {
+            1.0 + 0.045 * (TAU * self.vib_drift_phase).sin()
+        } else {
+            1.0
+        };
+        self.vib_phase += (self.vib_rate_hz * rate_scale) / sr;
         if self.vib_phase >= 1.0 {
             self.vib_phase -= 1.0;
         }
@@ -928,10 +1015,18 @@ impl ModalSynthVoice {
             self.attack_env = (self.attack_env + self.attack_inc).min(1.0);
         }
 
+        let vm = vibrato_depth.clamp(0.0, 1.5);
+        let (vib_sin, vib_cos) = if vm > 1.0e-4 {
+            (TAU * self.vib_phase).sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+        let vane_closed = 0.5 * (1.0 - vib_sin); // 0 = resonator tube fully open, 1 = closed
+
         let mut modal_sum = 0.0_f32;
         let mut max_mag_sq = 0.0_f32;
 
-        for p in &mut self.partials[..self.partial_count] {
+        for (p_idx, p) in self.partials[..self.partial_count].iter_mut().enumerate() {
             if !p.active {
                 continue;
             }
@@ -947,11 +1042,57 @@ impl ModalSynthVoice {
                 if mag_sq > max_mag_sq {
                     max_mag_sq = mag_sq;
                 }
-                modal_sum += next_im * p.gain;
+                let mode_mod = if vm <= 1.0e-4 || p.fixed_body_mode {
+                    1.0
+                } else if self.is_pluck_voice {
+                    // Subtle string-tension brightness coupling on upper partials
+                    if p_idx >= 2 {
+                        1.0 + 0.14 * vm.min(1.2) * (0.5 * (1.0 - vib_cos))
+                    } else {
+                        1.0
+                    }
+                } else {
+                    let d = vm.min(1.2);
+                    match self.regime {
+                        // Real vibraphone rotating resonator vane: strong AM on fundamental tube mode,
+                        // rapidly tapering on higher bar overtones that radiate directly from the bar!
+                        ModalRegime::Bar | ModalRegime::ArchedBar => {
+                            let coupling = match p_idx {
+                                0 => 0.62,
+                                1 => 0.26,
+                                _ => 0.07,
+                            };
+                            (1.0 - coupling * d * vane_closed).clamp(0.22, 1.05)
+                        }
+                        // Tubular bells / chimes: quadrature radial-mode beating shimmer
+                        ModalRegime::Tube => {
+                            let lfo = if (p_idx & 1) == 0 { vib_sin } else { vib_cos };
+                            (1.0 + 0.26 * d * lfo).clamp(0.55, 1.45)
+                        }
+                        // Plates / gongs / cymbals: mode-dependent radiation-lobe shimmer
+                        ModalRegime::Plate => {
+                            let lfo = if (p_idx & 1) == 0 { vib_sin } else { -vib_cos };
+                            (1.0 + 0.28 * d * lfo).clamp(0.52, 1.48)
+                        }
+                        // Arbitrary 3D solid blocks / sculptures: hand-cupping cavity AM
+                        ModalRegime::Block => {
+                            (1.0 - 0.34 * d * vane_closed).clamp(0.48, 1.05)
+                        }
+                    }
+                };
+                modal_sum += next_im * p.gain * mode_mod;
             }
         }
 
-        let modal_out = modal_sum * self.attack_env * self.voice_level;
+        let raw_modal_out = modal_sum * self.attack_env * self.voice_level;
+        let modal_out = if !self.is_pluck_voice
+            && matches!(self.regime, ModalRegime::Plate | ModalRegime::Block)
+            && vm > 1.0e-4
+        {
+            self.cup_filter.process(raw_modal_out)
+        } else {
+            raw_modal_out
+        };
         let mut pulse_out = 0.0_f32;
         let mut ir_pulse_send = 0.0_f32;
 
@@ -1062,6 +1203,37 @@ mod tests {
             "Harder impact must shorten Hertzian tau_c ({} vs {})",
             v_hard.tau_c_sec,
             v_soft.tau_c_sec
+        );
+    }
+
+    #[test]
+    fn rigid_bar_vibrato_preserves_pitch_while_plucked_string_bends_asymmetrically() {
+        let sr = 48_000.0;
+        let marimba = ModalPatch::default_marimba();
+        let mut bar_v = ModalSynthVoice::new(0, sr);
+        bar_v.trigger(60, 0.85, 261.63, 1.0, 1.0, 0.0, 1.0, 0.002, 0.3, false, &marimba);
+        let init_cos = bar_v.partials[0].step_cos;
+        for _ in 0..12_000 {
+            bar_v.render_sample(1.0, 1.0);
+        }
+        assert!(
+            (bar_v.partials[0].step_cos - init_cos).abs() < 1.0e-6,
+            "Rigid bar vibrato must be resonator-vane AM, not pitch wobble"
+        );
+
+        let guitar = ModalPatch::default_plucked_string();
+        let mut pluck_v = ModalSynthVoice::new(1, sr);
+        pluck_v.trigger(57, 0.85, 220.0, 1.0, 1.0, 0.0, 1.0, 0.002, 0.5, false, &guitar);
+        let mut max_mult = 1.0_f32;
+        let mut min_mult = 1.0_f32;
+        for _ in 0..24_000 {
+            pluck_v.render_sample(1.0, 1.0);
+            max_mult = max_mult.max(pluck_v.last_pitch_mult);
+            min_mult = min_mult.min(pluck_v.last_pitch_mult);
+        }
+        assert!(
+            (max_mult - 1.0) > (1.0 - min_mult) * 2.0 && max_mult > 1.01,
+            "Plucked string vibrato should bend predominantly sharp (min={min_mult:.5}, max={max_mult:.5})"
         );
     }
 }
