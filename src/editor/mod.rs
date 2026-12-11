@@ -1447,8 +1447,10 @@ fn draw_three_layer_stack_panel(
                         });
                     });
 
-                    // Bottom sub-row: Vol % + Pan + Transpose + M / S
+                    // Bottom sub-row: Vol % + Pan + Transpose + M / S (disabled when layer slot is empty)
+                    let has_layer = layer_idx == 0 || preset.extra_layers.get(layer_idx - 1).is_some();
                     ui.add_space(3.0);
+                    ui.add_enabled_ui(has_layer, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.label(RichText::new("Vol").size(9.5).color(TEXT_MUTED));
@@ -1557,6 +1559,7 @@ fn draw_three_layer_stack_panel(
                             }
                         });
                     });
+                    });
                 });
             });
             ui.add_space(3.0);
@@ -1611,7 +1614,7 @@ fn draw_hero_play_deck(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
-                RichText::new("ARTICULATION / KEYSWITCH")
+                RichText::new("ARTICULATION")
                     .font(FontId::new(9.5, FontFamily::Monospace))
                     .color(TEXT_MUTED),
             );
@@ -1682,7 +1685,6 @@ fn draw_hero_play_deck(
                                 setter.begin_set_parameter(&params.keyswitch_octave);
                                 setter.set_parameter(&params.keyswitch_octave, opt);
                                 setter.end_set_parameter(&params.keyswitch_octave);
-                                params.host_set_keyswitch_octave(opt);
                             }
                         }
                     });
@@ -2501,7 +2503,6 @@ fn draw_macro_knobs_card(
                 setter.begin_set_parameter(&params.key_noise);
                 setter.set_parameter(&params.key_noise, next);
                 setter.end_set_parameter(&params.key_noise);
-                params.host_set_key_noise(next);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(

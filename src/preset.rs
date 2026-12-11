@@ -1170,6 +1170,7 @@ impl BodyIrPayload {
             &self.sample_rate.to_le_bytes(),
             &self.radiation_gain.to_bits().to_le_bytes(),
             self.f32_base64.as_deref().unwrap_or("").as_bytes(),
+            self.right_f32_base64.as_deref().unwrap_or("").as_bytes(),
             self.wav_base64.as_deref().unwrap_or("").as_bytes(),
         ] {
             for &b in bytes {
@@ -1615,6 +1616,8 @@ impl MeshAcousticPreset {
         bowed: Option<&BowedStringPreset>,
         modal: Option<&ModalBodyPreset>,
         string: Option<&PluckedStringPreset>,
+        membrane: Option<&MembranePreset>,
+        nonlinear_plate: Option<&NonlinearPlatePreset>,
         bridge_admittance: Option<&BridgeAdmittancePreset>,
         body_ir: Option<&BodyIrPayload>,
         sr: f32,
@@ -1637,7 +1640,7 @@ impl MeshAcousticPreset {
                         } else {
                             (55.0, 5.0, &[])
                         };
-                    ActiveDspPatch::from_wind_params(
+                    let mut p = ActiveDspPatch::from_wind_params(
                         w.exciter.to_dsp(),
                         w.bore_shape.to_dsp(),
                         w.bell_cutoff_hz,
@@ -1654,7 +1657,33 @@ impl MeshAcousticPreset {
                         w.default_breath_kpa,
                         w.harmonic_lock_mode,
                     )
-                    .with_wind_embouchure(w.default_embouchure_hz)
+                    .with_wind_embouchure(w.default_embouchure_hz);
+                    if w.brassiness > 0.0 {
+                        p.wind.brassiness = w.brassiness.clamp(0.0, 1.0);
+                    }
+                    if let Some(ll) = w.labium_length_m {
+                        p.wind.labium_length_m = ll.clamp(0.003, 0.025);
+                    }
+                    if w.bore_mode.as_deref() == Some("reflection") {
+                        if let Some(b64) = w.reflection_ir_f32_base64.as_deref() {
+                            if let Ok(bytes) = decode_clean_base64(b64) {
+                                let (chunks, _) = bytes.as_chunks::<4>();
+                                let taps: Vec<f32> = chunks
+                                    .iter()
+                                    .take(crate::dsp::wind::MAX_REFLECTION_IR_TAPS)
+                                    .map(|&c| {
+                                        let v = f32::from_le_bytes(c);
+                                        if v.is_finite() { v.clamp(-1.5, 1.5) } else { 0.0 }
+                                    })
+                                    .collect();
+                                if taps.len() >= 8 {
+                                    p.wind.bore_mode = crate::dsp::wind::WindBoreMode::Reflection;
+                                    p.wind.reflection_ir = Some(std::sync::Arc::new(taps));
+                                }
+                            }
+                        }
+                    }
+                    p
                 } else {
                     ActiveDspPatch::clarinet()
                 }
@@ -1912,6 +1941,54 @@ impl MeshAcousticPreset {
             }
         }
 
+        let (use_vk_plate, vk_plate) = if let Some(np) = nonlinear_plate {
+            let mut vp = crate::dsp::VkPlatePatch::default_b20_crash_cymbal();
+            vp.crash_sensitivity = np.crash_sensitivity.clamp(0.2, 3.0);
+            vp.bloom_delay_ms = np.bloom_delay_ms.clamp(5.0, 180.0);
+            vp.pitch_glide_cents = np.pitch_glide_cents.clamp(0.0, 120.0);
+            vp.shimmer_mix = np.shimmer_mix.clamp(0.0, 1.0);
+            vp.arch_ratio = np.arch_ratio.clamp(0.0, 0.45);
+            if let Some(m) = modal {
+                vp.fundamental_hz = m.fundamental_hz.clamp(40.0, 4000.0);
+                vp.quality_q = m.material.quality_q.clamp(40.0, 6000.0);
+                vp.brightness = m.material.brightness.clamp(0.1, 1.0);
+                if !m.raw_freqs_hz.is_empty() && m.fundamental_hz > 10.0 {
+                    let count = m.raw_freqs_hz.len().min(crate::dsp::MAX_VK_MODES);
+                    vp.mode_count = count;
+                    for (i, &f) in m.raw_freqs_hz.iter().take(count).enumerate() {
+                        vp.mode_ratios[i] = (f / m.fundamental_hz).clamp(0.5, 40.0);
+                    }
+                }
+            }
+            (true, vp)
+        } else {
+            (false, crate::dsp::VkPlatePatch::default_b20_crash_cymbal())
+        };
+
+        let (use_coupled_drum, coupled_drum) = if let Some(mem) = membrane {
+            let mut dp = if mem.is_closed_kettle {
+                crate::dsp::CoupledDrumPatch::default_timpani()
+            } else {
+                crate::dsp::CoupledDrumPatch::default_concert_snare()
+            };
+            if mem.radius_m > 0.03 {
+                dp.radius_m = mem.radius_m.clamp(0.04, 1.2);
+            }
+            if mem.tension_n_per_m > 20.0 {
+                dp.tension_n_per_m = mem.tension_n_per_m.clamp(40.0, 55_000.0);
+            }
+            if mem.areal_density_kg_m2 > 0.02 {
+                dp.areal_density_kg_m2 = mem.areal_density_kg_m2.clamp(0.05, 5.0);
+            }
+            dp.has_shell_cavity = mem.has_shell_cavity;
+            dp.is_closed_kettle = mem.is_closed_kettle;
+            dp.snare_buzz = mem.snare_strainer_tension.clamp(0.0, 1.0);
+            dp.rimshot_sensitivity = mem.rimshot_sensitivity.clamp(0.0, 2.0);
+            (true, dp)
+        } else {
+            (false, crate::dsp::CoupledDrumPatch::default_concert_snare())
+        };
+
         crate::dsp::ActiveLayerPatch {
             enabled,
             muted,
@@ -1929,6 +2006,10 @@ impl MeshAcousticPreset {
             bowed: base.bowed,
             string_wg,
             modal: base.modal,
+            use_vk_plate,
+            vk_plate,
+            use_coupled_drum,
+            coupled_drum,
             body_ir: base.body_ir,
         }
     }
@@ -1954,6 +2035,8 @@ impl MeshAcousticPreset {
             self.bowed.as_ref(),
             self.modal.as_ref(),
             self.string.as_ref(),
+            self.membrane.as_ref(),
+            self.nonlinear_plate.as_ref(),
             self.bridge_admittance.as_ref(),
             self.effective_body_ir(),
             sr,
@@ -1983,6 +2066,8 @@ impl MeshAcousticPreset {
                 extra.bowed.as_ref(),
                 extra.modal.as_ref(),
                 extra.string.as_ref(),
+                extra.membrane.as_ref(),
+                extra.nonlinear_plate.as_ref(),
                 extra.bridge_admittance.as_ref(),
                 extra.body_ir.as_ref(),
                 sr,

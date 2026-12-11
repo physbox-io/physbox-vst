@@ -29,6 +29,7 @@
 // ---------------------------------------------------------------------------
 
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 use super::biquad::{flush_denormal, Biquad, OnePoleSmoother};
 
@@ -37,7 +38,23 @@ pub const AIR_DENSITY: f32 = 1.18; // kg/m³
 pub const MAX_IMPEDANCE_BINS: usize = 600;
 pub const MAX_WIND_HARMONICS: usize = 28;
 pub const NUM_WIND_HARMONICS: usize = MAX_WIND_HARMONICS;
+pub const MAX_REFLECTION_IR_TAPS: usize = 384;
+const SHOCK_BUF_LEN: usize = 512;
+const SHOCK_BUF_MASK: usize = SHOCK_BUF_LEN - 1;
+const SHOCK_D0: usize = 128;
+const REFL_HIST_LEN: usize = 512;
+const REFL_HIST_MASK: usize = REFL_HIST_LEN - 1;
+const JET_BUF_LEN: usize = 64;
+const JET_BUF_MASK: usize = JET_BUF_LEN - 1;
 const INV_TANH_1_35: f32 = 1.143_168_9; // 1.0 / tanh(1.35)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindBoreMode {
+    /// 1D Conical Transfer-Matrix (TMM) impedance bore model.
+    Tmm,
+    /// Causal 3D cavity Reflection-Function FIR waveguide (Ocarinas & non-tubular Helmholtz cavities).
+    Reflection,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindExciter {
@@ -86,6 +103,14 @@ pub struct WindBorePatch {
     pub grid_mag_norm: [f32; MAX_IMPEDANCE_BINS],
     pub default_breath_kpa: f32,
     pub pan_spread: f32,
+    /// Brass nonlinear Burgers weak-shock steepening parameter `B ∈ [0.0, 1.0]` (0 for woodwinds/flutes).
+    pub brassiness: f32,
+    /// Bore wave propagation mode (`Tmm` for tubular winds, `Reflection` for 3D Helmholtz cavities/ocarinas).
+    pub bore_mode: WindBoreMode,
+    /// Labium air-jet window length in meters (default 8.4 mm for ocarina/flute).
+    pub labium_length_m: f32,
+    /// Optional causal reflection-function FIR `r[n]` (up to `MAX_REFLECTION_IR_TAPS` samples at native SR).
+    pub reflection_ir: Option<Arc<Vec<f32>>>,
 }
 
 impl Default for WindBorePatch {
@@ -147,6 +172,7 @@ impl WindBorePatch {
         );
         w.default_embouchure_hz = 46.0;
         w.default_breath_kpa = 2.8;
+        w.brassiness = 0.0;
         w
     }
 
@@ -215,6 +241,14 @@ impl WindBorePatch {
         let grid_len = tmm.mag_norm.len().min(MAX_IMPEDANCE_BINS);
         grid_mag[..grid_len].copy_from_slice(&tmm.mag_norm[..grid_len]);
 
+        let brassiness = if exciter == WindExciter::BrassLip && bore_shape == BoreShape::FlaredHorn {
+            0.42
+        } else if exciter == WindExciter::BrassLip {
+            0.25
+        } else {
+            0.0
+        };
+
         Self {
             exciter,
             bore_shape,
@@ -234,6 +268,10 @@ impl WindBorePatch {
             grid_mag_norm: grid_mag,
             default_breath_kpa: 2.6,
             pan_spread: 0.18,
+            brassiness,
+            bore_mode: WindBoreMode::Tmm,
+            labium_length_m: 0.0084,
+            reflection_ir: None,
         }
     }
 
@@ -916,6 +954,26 @@ pub struct WindVoice {
     use_body_ir: bool,
     pan_l: f32,
     pan_r: f32,
+
+    // Burgers weak-shock brass nonlinear wave-steepening state (`windBoreProcessor.js`)
+    brassiness: f32,
+    shock_buf: [f32; SHOCK_BUF_LEN],
+    shock_idx: usize,
+    shock_dc: f32,
+
+    // Causal Reflection-Function FIR cavity waveguide state (Ocarina / Helmholtz cavities)
+    use_reflection_fir: bool,
+    refl_ir: [f32; MAX_REFLECTION_IR_TAPS],
+    refl_ir_len: usize,
+    p_plus_hist: [f32; REFL_HIST_LEN],
+    p_plus_hist_idx: usize,
+    jet_buf: [f32; JET_BUF_LEN],
+    jet_idx: usize,
+    jet_hp: f32,
+    refl_rad_lp: f32,
+    refl_dc_x1: f32,
+    refl_dc_y1: f32,
+    labium_length_m: f32,
 }
 
 impl WindVoice {
@@ -974,6 +1032,22 @@ impl WindVoice {
             use_body_ir: false,
             pan_l: 0.707,
             pan_r: 0.707,
+            brassiness: 0.0,
+            shock_buf: [0.0; SHOCK_BUF_LEN],
+            shock_idx: 0,
+            shock_dc: 0.0,
+            use_reflection_fir: false,
+            refl_ir: [0.0; MAX_REFLECTION_IR_TAPS],
+            refl_ir_len: 0,
+            p_plus_hist: [0.0; REFL_HIST_LEN],
+            p_plus_hist_idx: 0,
+            jet_buf: [0.0; JET_BUF_LEN],
+            jet_idx: 0,
+            jet_hp: 0.0,
+            refl_rad_lp: 0.0,
+            refl_dc_x1: 0.0,
+            refl_dc_y1: 0.0,
+            labium_length_m: 0.0084,
         }
     }
 
@@ -1002,6 +1076,17 @@ impl WindVoice {
         self.bell_lowpass_1.reset();
         self.bell_lowpass_2.reset();
         self.noise_bandpass.reset();
+        self.shock_buf.fill(0.0);
+        self.shock_idx = 0;
+        self.shock_dc = 0.0;
+        self.p_plus_hist.fill(0.0);
+        self.p_plus_hist_idx = 0;
+        self.jet_buf.fill(0.0);
+        self.jet_idx = 0;
+        self.jet_hp = 0.0;
+        self.refl_rad_lp = 0.0;
+        self.refl_dc_x1 = 0.0;
+        self.refl_dc_y1 = 0.0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1112,6 +1197,48 @@ impl WindVoice {
         self.cached_formant_q = solved.formant_q;
         self.cached_bell_q = solved.bell_q;
         self.cached_breach = bore.breach_factor;
+        self.brassiness = bore.brassiness.clamp(0.0, 1.0);
+        self.labium_length_m = bore.labium_length_m.clamp(0.003, 0.025);
+
+        if bore.bore_mode == WindBoreMode::Reflection {
+            if let Some(ir_arc) = bore.reflection_ir.as_deref() {
+                if ir_arc.len() >= 8 {
+                    let n = ir_arc.len().min(MAX_REFLECTION_IR_TAPS);
+                    // Resample/stretch FIR time-axis proportionally to target_hz / reference_pitch_hz
+                    // so an ocarina / Helmholtz cavity plays chromatically across the keyboard!
+                    let pitch_ratio = (target_hz / bore.reference_pitch_hz.max(40.0)).clamp(0.35, 3.0);
+                    let scaled_len = ((n as f32) / pitch_ratio)
+                        .round()
+                        .clamp(8.0, MAX_REFLECTION_IR_TAPS as f32) as usize;
+                    for k in 0..scaled_len {
+                        let src_pos = (k as f32) * pitch_ratio;
+                        let i0 = (src_pos as usize).min(n - 1);
+                        let i1 = (i0 + 1).min(n - 1);
+                        let frac = src_pos - (i0 as f32);
+                        // Scale tap energy by pitch_ratio to conserve loop-gain magnitude across pitch shifts
+                        self.refl_ir[k] = (ir_arc[i0] + frac * (ir_arc[i1] - ir_arc[i0])) * pitch_ratio;
+                    }
+                    self.refl_ir_len = scaled_len;
+                    self.use_reflection_fir = true;
+                    if !was_sounding {
+                        self.p_plus_hist.fill(0.0);
+                        self.p_plus_hist_idx = 0;
+                        self.jet_buf.fill(0.0);
+                        self.jet_idx = 0;
+                        self.jet_hp = 0.0;
+                        self.refl_rad_lp = 0.0;
+                        self.refl_dc_x1 = 0.0;
+                        self.refl_dc_y1 = 0.0;
+                    }
+                } else {
+                    self.use_reflection_fir = false;
+                }
+            } else {
+                self.use_reflection_fir = false;
+            }
+        } else {
+            self.use_reflection_fir = false;
+        }
 
         self.update_filter_coeffs(
             self.bell_lp_smoother.current(),
@@ -1383,6 +1510,76 @@ impl WindVoice {
 
         let inst_freq = (base_freq + vib_hz).clamp(16.0, sr * 0.475);
 
+        // Causal Reflection-Function FIR cavity waveguide (Ocarina / sculpted Helmholtz cavity)
+        if self.use_reflection_fir && self.refl_ir_len >= 8 {
+            let dt = 1.0 / sr;
+            self.rng_state = self
+                .rng_state
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let white = ((self.rng_state as i32) as f32) * (1.0 / 2_147_483_648.0);
+            let p_mouth = (amp * 3.8 * breath_am).clamp(0.0, 1.35) * (1.0 + 0.03 * white);
+
+            // 1. Causal FIR convolution: p^-[n] = sum_{k=0}^{L-1} r[k] * p^+[n - 1 - k]
+            let mut p_minus = 0.0_f32;
+            let base = self.p_plus_hist_idx;
+            for k in 0..self.refl_ir_len {
+                let tap = self.p_plus_hist[(base.wrapping_sub(1 + k)) & REFL_HIST_MASK];
+                p_minus += self.refl_ir[k] * tap;
+            }
+
+            // 2. Phase-balanced air-jet labium exciter (`windBoreProcessor.js` lines 642-660)
+            let alpha_hp = (TAU * (inst_freq * 0.22).max(40.0) * dt).min(0.18);
+            self.jet_hp += alpha_hp * (p_minus - self.jet_hp);
+            let ac_bore = p_minus - self.jet_hp;
+            let lab_scale = (self.labium_length_m / 0.0084).clamp(0.5, 1.8);
+            let jet_delay = ((sr / (inst_freq * 14.0).max(120.0)) * lab_scale)
+                .round()
+                .clamp(2.0, 24.0) as usize;
+            self.jet_buf[self.jet_idx] = ac_bore;
+            let delayed_ac = self.jet_buf[(self.jet_idx.wrapping_sub(jet_delay)) & JET_BUF_MASK];
+            self.jet_idx = (self.jet_idx + 1) & JET_BUF_MASK;
+
+            let u_jet =
+                (0.62 * ac_bore + 0.38 * delayed_ac) * (1.85 + 0.85 * p_mouth) + 0.065 * p_mouth * white;
+            let jet = -p_mouth * 0.74 * (u_jet * 1.45).tanh();
+            let p_in0 = (-0.78 * ac_bore + jet).clamp(-1.6, 1.6);
+
+            self.p_plus_hist[self.p_plus_hist_idx] = p_in0;
+            self.p_plus_hist_idx = (self.p_plus_hist_idx + 1) & REFL_HIST_MASK;
+
+            // Volume velocity radiation + DC blocker + soft-knee limiter
+            let u_flow = 0.5 * (p_in0 - p_minus);
+            let bell_alpha = (TAU * eff_bell_lp.clamp(300.0, 6000.0) * dt).min(0.45);
+            self.refl_rad_lp += bell_alpha * (u_flow - self.refl_rad_lp);
+            let radiated = (u_flow - self.refl_rad_lp) * 0.85 + 0.72 * self.refl_rad_lp;
+            let dc_out = radiated - self.refl_dc_x1 + 0.996 * self.refl_dc_y1;
+            self.refl_dc_x1 = radiated;
+            self.refl_dc_y1 = flush_denormal(dc_out);
+
+            let scaled = dc_out * 0.85;
+            let abs_s = scaled.abs();
+            let tonal_refl = if abs_s > 0.78 {
+                scaled.signum() * (0.78 + 0.20 * ((abs_s - 0.78) / 0.20).tanh())
+            } else {
+                scaled
+            };
+
+            if self.use_body_ir {
+                let dry_mono = flush_denormal(tonal_refl * 0.82);
+                let send_mono = flush_denormal(tonal_refl * 0.55);
+                return (
+                    dry_mono * self.pan_l,
+                    dry_mono * self.pan_r,
+                    send_mono * self.pan_l,
+                    send_mono * self.pan_r,
+                );
+            } else {
+                let dry_mono = flush_denormal(tonal_refl);
+                return (dry_mono * self.pan_l, dry_mono * self.pan_r, 0.0, 0.0);
+            }
+        }
+
         self.phase += inst_freq / sr;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
@@ -1473,7 +1670,28 @@ impl WindVoice {
         let body = self.body_formant.process(shaped);
         let bell1 = self.bell_lowpass_1.process(body);
         let bell2 = self.bell_lowpass_2.process(bell1);
-        let tonal_out = bell2 * amp * breath_am;
+        let mut tonal_out = bell2 * amp * breath_am;
+
+        // Burgers nonlinear weak-shock brass wave-steepening (`windBoreProcessor.js` lines 848-865):
+        // Positive pressure crests advance relative to troughs, generating fortissimo even+odd
+        // upper-harmonic brassy blare with zero DC offset or pitch drift.
+        if self.exciter == WindExciter::BrassLip && self.brassiness > 0.02 && coh <= 0.2 {
+            let shock_drive = self.brassiness * ((eff_drive - 0.65).max(0.0) * 1.45).min(1.5);
+            self.shock_buf[self.shock_idx] = tonal_out;
+            let x_center = self.shock_buf[(self.shock_idx.wrapping_sub(SHOCK_D0)) & SHOCK_BUF_MASK];
+            self.shock_dc = flush_denormal(self.shock_dc + 0.004 * (x_center - self.shock_dc));
+            let x_ac = x_center - self.shock_dc;
+            let d_max = ((0.145 * sr) / inst_freq.max(80.0)).min((SHOCK_D0 - 2) as f32);
+            let raw_shift = shock_drive * d_max * 9.0 * x_ac;
+            let shift = d_max * (raw_shift / d_max.max(0.5)).tanh();
+            let delay = (SHOCK_D0 as f32) - shift;
+            let di = delay.floor() as usize;
+            let frac = delay - (di as f32);
+            let s0 = self.shock_buf[(self.shock_idx.wrapping_sub(di)) & SHOCK_BUF_MASK];
+            let s1 = self.shock_buf[(self.shock_idx.wrapping_sub(di + 1)) & SHOCK_BUF_MASK];
+            tonal_out = s0 + frac * (s1 - s0);
+            self.shock_idx = (self.shock_idx + 1) & SHOCK_BUF_MASK;
+        }
 
         // Per-cycle air-puff rectifier (`buildPuffGateCurve`: `x > 0.30 ? ((x - 0.30)/0.70)^1.35 : 0`)
         let puff_rect = if puff_depth > 1.0e-6 && norm_osc > 0.30 {

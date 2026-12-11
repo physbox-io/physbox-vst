@@ -2,6 +2,7 @@
 //! host sample-rate-aware 3D Body IR patch conversion, lock-free DSP <-> GUI telemetry
 //! atomics, and GUI/QWERTY audition mini-keyboard queue.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -173,9 +174,10 @@ pub struct SharedPluginState {
     /// Pre-converted zero-allocation DSP patch (with `body_ir` resampled to `host_sample_rate`)
     /// so `Plugin::process()` never allocates on preset swap!
     pub active_patch: RwLock<ActiveDspPatch>,
-    /// Keeps the previous patch's `Arc<BodyIrPatch>` alive off the audio thread until the next swap
-    /// so `DspEngine::set_patch()` never deallocates on the audio thread.
-    pub prev_patch: RwLock<Option<ActiveDspPatch>>,
+    /// Bounded retirement ring keeping recently replaced patches' `Arc<BodyIrPatch>` alive off
+    /// the audio thread so `DspEngine::set_patch()` never deallocates on the audio thread even
+    /// during rapid GUI slider drags.
+    pub retired_patches: RwLock<VecDeque<ActiveDspPatch>>,
     pub preset_json_raw: RwLock<String>,
     pub preset_source: RwLock<String>,
     pub last_preset_error: RwLock<Option<String>>,
@@ -214,7 +216,7 @@ impl SharedPluginState {
         Self {
             current_preset: RwLock::new(Arc::new(initial)),
             active_patch: RwLock::new(patch),
-            prev_patch: RwLock::new(None),
+            retired_patches: RwLock::new(VecDeque::with_capacity(16)),
             preset_json_raw: RwLock::new(raw_json),
             preset_source: RwLock::new(source),
             last_preset_error: RwLock::new(None),
@@ -243,6 +245,14 @@ impl SharedPluginState {
         f32::from_bits(self.host_sample_rate_bits.load(Ordering::Acquire)).clamp(8_000.0, 192_000.0)
     }
 
+    fn retire_patch(&self, old: ActiveDspPatch) {
+        let mut ring = self.retired_patches.write();
+        if ring.len() >= 16 {
+            ring.pop_front();
+        }
+        ring.push_back(old);
+    }
+
     /// Updates host sample rate from `Plugin::initialize()` (off-audio-thread) and re-resamples
     /// any active 3D Vibro-Acoustic `body_ir` cleanly for the new host rate.
     pub fn set_host_sample_rate(&self, sample_rate: f32) {
@@ -254,7 +264,7 @@ impl SharedPluginState {
             let current = self.preset();
             let rebuilt = current.to_active_dsp_patch_for_rate(sr);
             let old = std::mem::replace(&mut *self.active_patch.write(), rebuilt);
-            *self.prev_patch.write() = Some(old);
+            self.retire_patch(old);
             self.preset_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -288,7 +298,7 @@ impl SharedPluginState {
             .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
 
         let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
-        *self.prev_patch.write() = Some(old);
+        self.retire_patch(old);
         *self.current_preset.write() = arc_preset;
         *self.preset_json_raw.write() = raw_json;
         *self.preset_source.write() = label;
@@ -302,17 +312,21 @@ impl SharedPluginState {
     /// thread, and bumps `preset_revision` so both the synth engine and UI plots update live.
     pub fn mutate_preset(&self, mutator: impl FnOnce(&mut MeshAcousticPreset)) -> u64 {
         let mut edited = (*self.preset()).clone();
+        let prev_kind = edited.instrument_kind;
         mutator(&mut edited);
+        let kind_changed = prev_kind != edited.instrument_kind;
         let sr = self.host_sample_rate();
         let next_patch = edited.to_active_dsp_patch_for_rate(sr);
         let raw_json = edited.to_pretty_json().unwrap_or_default();
         let arc_preset = Arc::new(edited);
 
-        self.active_articulation
-            .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
+        if kind_changed {
+            self.active_articulation
+                .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
+        }
 
         let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
-        *self.prev_patch.write() = Some(old);
+        self.retire_patch(old);
         *self.current_preset.write() = arc_preset;
         *self.preset_json_raw.write() = raw_json;
         *self.last_preset_error.write() = None;
@@ -722,6 +736,12 @@ impl MeshPluginParams {
             let on = normalized >= 0.5;
             self.host_key_noise
                 .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            return true;
+        }
+        if self.keyswitch_octave.as_ptr() == ptr {
+            let oct = self.keyswitch_octave.preview_plain(normalized.clamp(0.0, 1.0));
+            self.host_keyswitch_octave
+                .store(oct.to_u8() + 1, Ordering::Relaxed);
             return true;
         }
         false

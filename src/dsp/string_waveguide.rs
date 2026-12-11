@@ -204,10 +204,12 @@ impl StringWaveguidePatch {
     }
 }
 
-/// Shared per-layer sympathetic bridge velocity bus (O(1) running sum, zero allocations!).
+/// Shared per-layer sympathetic bridge velocity bus (per-sample 2x-OS accumulator, zero stale slots!).
 pub struct SharedBridgeBus {
-    pub sum_vel: [f64; BRIDGE_BUS_TICKS],
-    pub active_peak: f64,
+    pub prev_vel: [f64; 2],
+    pub cur_vel: [f64; 2],
+    pub prev_count: u32,
+    pub cur_count: u32,
 }
 
 impl Default for SharedBridgeBus {
@@ -219,14 +221,26 @@ impl Default for SharedBridgeBus {
 impl SharedBridgeBus {
     pub fn new() -> Self {
         Self {
-            sum_vel: [0.0; BRIDGE_BUS_TICKS],
-            active_peak: 0.0,
+            prev_vel: [0.0; 2],
+            cur_vel: [0.0; 2],
+            prev_count: 0,
+            cur_count: 0,
         }
     }
 
+    #[inline]
+    pub fn advance_sample(&mut self) {
+        self.prev_vel = self.cur_vel;
+        self.prev_count = self.cur_count;
+        self.cur_vel = [0.0; 2];
+        self.cur_count = 0;
+    }
+
     pub fn clear(&mut self) {
-        self.sum_vel.fill(0.0);
-        self.active_peak = 0.0;
+        self.prev_vel = [0.0; 2];
+        self.cur_vel = [0.0; 2];
+        self.prev_count = 0;
+        self.cur_count = 0;
     }
 }
 
@@ -419,8 +433,8 @@ pub struct StringWaveguideVoice {
     bm_y1: [f64; MAX_BRIDGE_MODES],
     bm_y2: [f64; MAX_BRIDGE_MODES],
 
-    // Per-voice contribution to shared sympathetic bridge bus
-    bridge_vel_out: [f64; BRIDGE_BUS_TICKS],
+    // Per-voice previous sample contribution to shared sympathetic bridge bus
+    prev_bridge_vel: [f64; 2],
 }
 
 impl StringWaveguideVoice {
@@ -531,7 +545,7 @@ impl StringWaveguideVoice {
             bm_x2: [0.0; MAX_BRIDGE_MODES],
             bm_y1: [0.0; MAX_BRIDGE_MODES],
             bm_y2: [0.0; MAX_BRIDGE_MODES],
-            bridge_vel_out: [0.0; BRIDGE_BUS_TICKS],
+            prev_bridge_vel: [0.0; 2],
         };
         v.set_sample_rate(sample_rate);
         v
@@ -598,7 +612,7 @@ impl StringWaveguideVoice {
         self.bm_x2 = [0.0; MAX_BRIDGE_MODES];
         self.bm_y1 = [0.0; MAX_BRIDGE_MODES];
         self.bm_y2 = [0.0; MAX_BRIDGE_MODES];
-        self.bridge_vel_out = [0.0; BRIDGE_BUS_TICKS];
+        self.prev_bridge_vel = [0.0; 2];
     }
 
     fn load_bridge_modes(&mut self, patch: &StringWaveguidePatch) {
@@ -797,12 +811,17 @@ impl StringWaveguideVoice {
                 let g_b = (-TAU * f_b / os_rate).exp();
                 let f_n = (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2000.0));
                 let g_n = (-TAU * f_n / os_rate).exp();
-                let disp_c = clamp_finite(-self.inharmonicity_b.sqrt() * 1.4, -0.35, 0.0, 0.0);
+                let disp_stages = if is_hammer { 4 } else { 1 };
+                let disp_c = if is_hammer {
+                    clamp_finite(-(self.inharmonicity_b.max(1e-7).sqrt()) * 0.42, -0.085, -0.008, -0.025)
+                } else {
+                    clamp_finite(-self.inharmonicity_b.sqrt() * 1.4, -0.35, 0.0, 0.0)
+                };
                 let init_pitch = (pitch * (1.0 + init_droop)).max(24.0);
                 let w0 = TAU * init_pitch / os_rate;
                 let total_filter_d = onepole_lp_phase_delay(g_b, w0)
                     + onepole_lp_phase_delay(g_n, w0)
-                    + allpass1_phase_delay(disp_c, w0);
+                    + (disp_stages as f64) * allpass1_phase_delay(disp_c, w0);
                 let period_samples = os_rate / init_pitch;
                 let avail_delay = (period_samples - total_filter_d).max(10.0);
                 let d_b = (0.5 * avail_delay * b).clamp(2.5, (0.5 * avail_delay - 2.5).max(2.5));
@@ -1109,10 +1128,6 @@ impl StringWaveguideVoice {
         } else {
             clamp_finite(-self.inharmonicity_b.sqrt() * 1.4, -0.35, 0.0, 0.0)
         };
-        let mut total_loop_filter_delay = g_bridge_lp / (1.0 - g_bridge_lp).max(1e-4)
-            + g_nut_lp / (1.0 - g_nut_lp).max(1e-4)
-            + (disp_stages as f64) * ((1.0 - disp_coeff) / (1.0 + disp_coeff).max(0.2));
-        let _ = &mut total_loop_filter_delay;
 
         let vib_inc = TAU * self.vib_rate_hz / os_rate;
         let vib_max_frac = self.vib_depth_frac * if is_stopped { 1.0 } else { 0.35 };
@@ -1236,26 +1251,31 @@ impl StringWaveguideVoice {
                 v_bridge_modal += yc;
             }
 
-            // Shared sympathetic bridge velocity bus (O(1) running sum)
+            // Shared sympathetic bridge velocity bus (per-sample 2x-OS accumulator, zero stale slots!)
+            let _ = tick;
             let mut v_bridge_total = v_bridge_modal;
-            if tick < BRIDGE_BUS_TICKS {
-                let bus_sample = if bm_count > 0 {
-                    v_bridge_modal
-                } else {
-                    0.03 * self.bridge_coupling * v_inc_bridge
-                };
-                let prev_mine = self.bridge_vel_out[tick];
-                self.bridge_vel_out[tick] = bus_sample;
-                let symp_sum = shared_bus.sum_vel[tick] - prev_mine;
-                shared_bus.sum_vel[tick] = symp_sum + bus_sample;
-                v_bridge_total += symp_scale * symp_sum;
+            let bus_sample = if bm_count > 0 {
+                v_bridge_modal
+            } else {
+                0.03 * self.bridge_coupling * v_inc_bridge
+            };
+            let norm_denom = (shared_bus.prev_count.max(1) as f64).sqrt();
+            let symp_sum = (shared_bus.prev_vel[os] - self.prev_bridge_vel[os]) / norm_denom;
+            self.prev_bridge_vel[os] = bus_sample;
+            shared_bus.cur_vel[os] += bus_sample;
+            if os == 0 {
+                shared_bus.cur_count += 1;
             }
+            v_bridge_total += (symp_scale * symp_sum).clamp(-0.25, 0.25);
 
             let v_bridge_refl = r_bridge * (-v_inc_bridge + 2.0 * v_bridge_total);
             self.vb_minus.write(v_bridge_refl);
 
             // 3. Nut reflection
             self.nut_lp = (1.0 - g_nut_lp) * v_at_nut + g_nut_lp * self.nut_lp;
+            if self.nut_lp.abs() < 1e-24 {
+                self.nut_lp = 0.0;
+            }
             self.vn_minus.write(-r_nut * self.nut_lp);
 
             // 4. Contact interaction: Bow stick-slip, Hunt-Crossley hammer, or fretboard buzz
@@ -1294,8 +1314,14 @@ impl StringWaveguideVoice {
             if is_pluck_mode {
                 let inst_e = v_at_bridge * v_at_bridge + vp_in * vp_in;
                 self.pluck_energy += self.energy_alpha * (inst_e - self.pluck_energy);
-                if self.action_height_mm < 15.0 {
+                if self.pluck_energy < 1e-24 {
+                    self.pluck_energy = 0.0;
+                }
+                if self.action_height_mm < 15.0 && !self.hammer_active {
                     self.fret_disp = self.fret_leak * self.fret_disp + vh * fret_disp_scale;
+                    if self.fret_disp.abs() < 1e-24 {
+                        self.fret_disp = 0.0;
+                    }
                     if self.fret_disp < -self.action_height_mm {
                         let pen = -self.action_height_mm - self.fret_disp;
                         let raw_dv = 0.24 * pen + if vh < 0.0 { -0.48 * vh } else { 0.0 };
@@ -1344,9 +1370,27 @@ impl StringWaveguideVoice {
                 (v_at_bridge + 0.36 * vp_in) * (self.smooth_beta * 1.55)
             };
             self.energy_env = 0.9992 * self.energy_env + 0.0008 * (raw_bridge * raw_bridge);
+            if self.energy_env < 1e-24 {
+                self.energy_env = 0.0;
+            }
+            if self.bridge_lp.abs() < 1e-24 {
+                self.bridge_lp = 0.0;
+            }
+            if self.vp_lp.abs() < 1e-24 {
+                self.vp_lp = 0.0;
+            }
+            if self.dv_lp.abs() < 1e-24 {
+                self.dv_lp = 0.0;
+            }
 
             self.ds_lp1 += self.ds_alpha * (raw_bridge - self.ds_lp1);
             self.ds_lp2 += self.ds_alpha * (self.ds_lp1 - self.ds_lp2);
+            if self.ds_lp1.abs() < 1e-24 {
+                self.ds_lp1 = 0.0;
+            }
+            if self.ds_lp2.abs() < 1e-24 {
+                self.ds_lp2 = 0.0;
+            }
             decimated = self.ds_lp2;
         }
 
@@ -1425,6 +1469,7 @@ mod tests {
             for block in 0..375 {
                 let _ = block;
                 for n in 0..64 {
+                    bus.advance_sample();
                     let (l, r, _, _) = voice.render_sample(n * 2, &mut bus);
                     assert!(l.is_finite() && r.is_finite(), "{mode:?} produced NaN/Inf");
                     samples.push(l);

@@ -123,7 +123,7 @@ impl BodyIrPatch {
         let sig = if signature_hash != 0 {
             signature_hash
         } else {
-            hash_ir_samples(&samples, sr)
+            hash_ir_samples(&samples, samples_r.as_deref(), sr)
         };
         Self {
             enabled: true,
@@ -142,7 +142,7 @@ impl BodyIrPatch {
 }
 
 #[inline]
-fn hash_ir_samples(samples: &[f32], sample_rate: f32) -> u64 {
+fn hash_ir_samples(samples: &[f32], samples_r: Option<&[f32]>, sample_rate: f32) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in sample_rate.to_bits().to_le_bytes() {
         h ^= b as u64;
@@ -153,6 +153,16 @@ fn hash_ir_samples(samples: &[f32], sample_rate: f32) -> u64 {
         for b in s.to_bits().to_le_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if let Some(sr_slice) = samples_r {
+        h ^= 0x5354_4552_454F_u64;
+        let r_step = (sr_slice.len() / 64).max(1);
+        for s in sr_slice.iter().step_by(r_step) {
+            for b in s.to_bits().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
         }
     }
     h ^ (samples.len() as u64)
@@ -728,8 +738,8 @@ impl BodyConvolver {
                 let frac = src_pos - (i0 as f32);
                 *dst = (src[i0] + (src[i1] - src[i0]) * frac) * amp_scale;
             }
-            let r_resampled = if let Some(sr_slice) = src_r {
-                let r_max = sr_slice.len().saturating_sub(1);
+            let r_resampled = if let Some(sr_slice) = src_r.filter(|s| !s.is_empty()) {
+                let r_max = sr_slice.len() - 1;
                 for (i, dst) in self.resample_scratch_r.iter_mut().take(out_len).enumerate() {
                     let src_pos = (i as f32) * ratio;
                     let i0 = (src_pos.floor() as usize).min(r_max);

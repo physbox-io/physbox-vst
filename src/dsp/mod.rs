@@ -32,17 +32,24 @@
 pub mod biquad;
 pub mod bowed;
 pub mod convolver;
+pub mod coupled_drum;
 pub mod modal;
 pub mod reverb;
 pub mod string_waveguide;
+pub mod vk_plate;
 pub mod wind;
 
 pub use self::bowed::{BowedRegime, BowedStringPatch, MAX_BOWED_HARMONICS};
 pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
+pub use self::coupled_drum::{CoupledDrumPatch, CoupledDrumVoice};
 pub use self::string_waveguide::{
     BridgeModeSpec, SharedBridgeBus, StringExcitationMode, StringWaveguidePatch,
     StringWaveguideVoice, MAX_BRIDGE_MODES,
 };
+pub use self::vk_plate::{VkPlatePatch, VkPlateVoice, MAX_VK_MODES};
+
+pub const MAX_VK_VOICES: usize = 8;
+pub const MAX_DRUM_VOICES: usize = 4;
 
 use self::biquad::OnePoleSmoother;
 use self::bowed::{map_drive_to_bow_force, map_macro_to_bow_beta};
@@ -85,6 +92,10 @@ pub struct ActiveLayerPatch {
     pub bowed: BowedStringPatch,
     pub string_wg: StringWaveguidePatch,
     pub modal: ModalPatch,
+    pub use_vk_plate: bool,
+    pub vk_plate: VkPlatePatch,
+    pub use_coupled_drum: bool,
+    pub coupled_drum: CoupledDrumPatch,
     pub body_ir: Option<Arc<BodyIrPatch>>,
 }
 
@@ -107,6 +118,10 @@ impl ActiveLayerPatch {
             bowed: BowedStringPatch::default_cremonese_cello(),
             string_wg: StringWaveguidePatch::default_cremonese_cello(),
             modal: ModalPatch::default_marimba(),
+            use_vk_plate: false,
+            vk_plate: VkPlatePatch::default_b20_crash_cymbal(),
+            use_coupled_drum: false,
+            coupled_drum: CoupledDrumPatch::default_concert_snare(),
             body_ir: None,
         }
     }
@@ -147,6 +162,10 @@ impl ActiveLayerPatch {
             bowed,
             string_wg,
             modal,
+            use_vk_plate: false,
+            vk_plate: VkPlatePatch::default_b20_crash_cymbal(),
+            use_coupled_drum: false,
+            coupled_drum: CoupledDrumPatch::default_concert_snare(),
             body_ir,
         }
     }
@@ -735,6 +754,12 @@ pub struct DspEngine {
     modal_voice_layer: [u8; MAX_POLYPHONY],
     modal_voice_art: [ArticulationMode; MAX_POLYPHONY],
 
+    vk_plate_voices: Box<[VkPlateVoice; MAX_VK_VOICES]>,
+    vk_plate_voice_layer: [u8; MAX_VK_VOICES],
+
+    drum_voices: Box<[CoupledDrumVoice; MAX_DRUM_VOICES]>,
+    drum_voice_layer: [u8; MAX_DRUM_VOICES],
+
     body_convolvers: Box<[BodyConvolver; MAX_LAYERS]>,
     reverb: StudioChamberReverb,
     master_gain_smoother: OnePoleSmoother,
@@ -772,6 +797,8 @@ impl DspEngine {
         let wind_voices = Box::new(std::array::from_fn(|i| WindVoice::new(i, sr)));
         let bowed_voices = Box::new(std::array::from_fn(|i| StringWaveguideVoice::new(i, sr)));
         let modal_voices = Box::new(std::array::from_fn(|i| ModalSynthVoice::new(i, sr)));
+        let vk_plate_voices = Box::new(std::array::from_fn(|i| VkPlateVoice::new(i, sr)));
+        let drum_voices = Box::new(std::array::from_fn(|i| CoupledDrumVoice::new(i, sr)));
         let body_convolvers = Box::new(std::array::from_fn(|_| BodyConvolver::new()));
         let bridge_buses = Box::new(std::array::from_fn(|_| SharedBridgeBus::new()));
         let default_patch = ActiveDspPatch::default();
@@ -790,6 +817,10 @@ impl DspEngine {
             modal_voices,
             modal_voice_layer: [0; MAX_POLYPHONY],
             modal_voice_art: [ArticulationMode::PercMallet; MAX_POLYPHONY],
+            vk_plate_voices,
+            vk_plate_voice_layer: [0; MAX_VK_VOICES],
+            drum_voices,
+            drum_voice_layer: [0; MAX_DRUM_VOICES],
             body_convolvers,
             reverb: StudioChamberReverb::new(),
             master_gain_smoother: OnePoleSmoother::new(0.90),
@@ -823,6 +854,12 @@ impl DspEngine {
             v.set_sample_rate(sr);
         }
         for v in self.modal_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        for v in self.vk_plate_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        for v in self.drum_voices.iter_mut() {
             v.set_sample_rate(sr);
         }
         let disabled_ir = BodyIrPatch::disabled();
@@ -865,6 +902,12 @@ impl DspEngine {
         for v in self.modal_voices.iter_mut() {
             v.reset();
         }
+        for v in self.vk_plate_voices.iter_mut() {
+            v.reset();
+        }
+        for v in self.drum_voices.iter_mut() {
+            v.reset();
+        }
         for bus in self.bridge_buses.iter_mut() {
             bus.clear();
         }
@@ -877,7 +920,21 @@ impl DspEngine {
     }
 
     /// Sets the active physical articulation / excitation mode (without cutting ringing tails).
+    /// Momentary `PercChoke` immediately damps active percussion/cymbal voices instead of latching.
     pub fn set_articulation(&mut self, mode: ArticulationMode) {
+        if mode == ArticulationMode::PercChoke {
+            for v in self.modal_voices.iter_mut() {
+                if v.active {
+                    v.release(0.025);
+                }
+            }
+            for v in self.vk_plate_voices.iter_mut() {
+                if v.active {
+                    v.set_choke(true);
+                }
+            }
+            return;
+        }
         self.active_articulation = mode;
     }
 
@@ -886,9 +943,14 @@ impl DspEngine {
     }
 
     /// Swaps the active DSP patch cleanly on the audio thread (ZERO heap allocations!).
-    /// Smoothly releases voices of any previous instrument family and crossfades the 3D `BodyConvolver`s.
+    /// Smoothly releases voices of any layer whose instrument family changed and crossfades `BodyConvolver`s.
     pub fn set_patch(&mut self, next_patch: ActiveDspPatch) {
         let prev_kind = self.patch.kind;
+        let prev_layer_kinds = [
+            (self.patch.layers[0].kind, self.patch.layers[0].use_vk_plate, self.patch.layers[0].use_coupled_drum),
+            (self.patch.layers[1].kind, self.patch.layers[1].use_vk_plate, self.patch.layers[1].use_coupled_drum),
+            (self.patch.layers[2].kind, self.patch.layers[2].use_vk_plate, self.patch.layers[2].use_coupled_drum),
+        ];
         let kind_changed = prev_kind != next_patch.kind;
         *self.patch = next_patch;
         let disabled_ir = BodyIrPatch::disabled();
@@ -901,19 +963,39 @@ impl DspEngine {
         }
         if kind_changed {
             self.active_articulation = self.patch.default_articulation;
-            for v in self.wind_voices.iter_mut() {
-                if v.active {
-                    v.release(0.025);
+        }
+        for li in 0..MAX_LAYERS {
+            let cur = (
+                self.patch.layers[li].kind,
+                self.patch.layers[li].use_vk_plate,
+                self.patch.layers[li].use_coupled_drum,
+            );
+            if prev_layer_kinds[li] != cur {
+                let li_u8 = li as u8;
+                for (i, v) in self.wind_voices.iter_mut().enumerate() {
+                    if v.active && self.wind_voice_layer[i] == li_u8 {
+                        v.release(0.025);
+                    }
                 }
-            }
-            for v in self.bowed_voices.iter_mut() {
-                if v.active {
-                    v.release(0.035);
+                for (i, v) in self.bowed_voices.iter_mut().enumerate() {
+                    if v.active && self.bowed_voice_layer[i] == li_u8 {
+                        v.release(0.035);
+                    }
                 }
-            }
-            for v in self.modal_voices.iter_mut() {
-                if v.active {
-                    v.release(0.035);
+                for (i, v) in self.modal_voices.iter_mut().enumerate() {
+                    if v.active && self.modal_voice_layer[i] == li_u8 {
+                        v.release(0.035);
+                    }
+                }
+                for (i, v) in self.vk_plate_voices.iter_mut().enumerate() {
+                    if v.active && self.vk_plate_voice_layer[i] == li_u8 {
+                        v.set_choke(true);
+                    }
+                }
+                for (i, v) in self.drum_voices.iter_mut().enumerate() {
+                    if v.active && self.drum_voice_layer[i] == li_u8 {
+                        v.release(0.035);
+                    }
                 }
             }
         }
@@ -1025,6 +1107,11 @@ impl DspEngine {
                 for v in self.modal_voices.iter_mut() {
                     if v.active {
                         v.release(0.025);
+                    }
+                }
+                for v in self.vk_plate_voices.iter_mut() {
+                    if v.active {
+                        v.set_choke(true);
                     }
                 }
             } else {
@@ -1179,6 +1266,49 @@ impl DspEngine {
                     has_ir,
                     &self.patch.layers[layer_idx].string_wg,
                 );
+            } else if self.patch.layers[layer_idx].use_vk_plate {
+                let slot_idx = self.select_vk_plate_voice_slot(note, layer_idx as u8);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let hard_stick = matches!(
+                    art,
+                    ArticulationMode::PercHardStick | ArticulationMode::DrumRimshot
+                );
+                let mut damp_scale = macros.bell_damping_scale;
+                if self.choke_held {
+                    damp_scale *= 0.12;
+                }
+                self.vk_plate_voice_layer[slot_idx] = layer_idx as u8;
+                self.vk_plate_voices[slot_idx].trigger(
+                    note,
+                    vel,
+                    target_hz,
+                    hard_stick,
+                    damp_scale,
+                    &self.patch.layers[layer_idx].vk_plate,
+                );
+                if self.choke_held {
+                    self.vk_plate_voices[slot_idx].set_choke(true);
+                }
+            } else if self.patch.layers[layer_idx].use_coupled_drum {
+                let slot_idx = self.select_drum_voice_slot(note, layer_idx as u8);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let strike_r = match art {
+                    ArticulationMode::DrumCenter => 0.14,
+                    ArticulationMode::DrumEdge => 0.72,
+                    ArticulationMode::DrumRimshot => 0.82,
+                    _ => (0.28 + 0.35 * macros.embouchure_brightness).clamp(0.08, 0.85),
+                };
+                let is_rimshot = art == ArticulationMode::DrumRimshot;
+                self.drum_voice_layer[slot_idx] = layer_idx as u8;
+                self.drum_voices[slot_idx].trigger(
+                    note,
+                    vel,
+                    target_hz,
+                    strike_r,
+                    is_rimshot,
+                    macros.bell_damping_scale,
+                    &self.patch.layers[layer_idx].coupled_drum,
+                );
             } else {
                 let slot_idx = self.select_modal_voice_slot(note, layer_idx as u8);
                 let unbent_hz = midi_note_to_hz(note, layer_semis);
@@ -1241,6 +1371,11 @@ impl DspEngine {
         if let Some(ks) = self.find_keyswitch(note, macros.keyswitch_offset) {
             if ks.momentary && ks.mode == ArticulationMode::PercChoke {
                 self.choke_held = false;
+                for v in self.vk_plate_voices.iter_mut() {
+                    if v.active {
+                        v.set_choke(false);
+                    }
+                }
             }
             return;
         }
@@ -1344,9 +1479,19 @@ impl DspEngine {
                 for v in self.modal_voices.iter_mut() {
                     v.reset();
                 }
+                for v in self.vk_plate_voices.iter_mut() {
+                    v.reset();
+                }
+                for v in self.drum_voices.iter_mut() {
+                    v.reset();
+                }
+                for bus in self.bridge_buses.iter_mut() {
+                    bus.clear();
+                }
                 for conv in self.body_convolvers.iter_mut() {
                     conv.reset();
                 }
+                self.choke_held = false;
                 self.held_keys_lo = 0;
                 self.held_keys_hi = 0;
                 self.sustain_pedal = false;
@@ -1371,6 +1516,16 @@ impl DspEngine {
                 for v in self.modal_voices.iter_mut() {
                     if v.active {
                         v.sustained_by_pedal = false;
+                        v.release(rel);
+                    }
+                }
+                for v in self.vk_plate_voices.iter_mut() {
+                    if v.active {
+                        v.set_choke(true);
+                    }
+                }
+                for v in self.drum_voices.iter_mut() {
+                    if v.active {
                         v.release(rel);
                     }
                 }
@@ -1476,6 +1631,44 @@ impl DspEngine {
             .unwrap_or(0)
     }
 
+    fn select_vk_plate_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
+        for (i, v) in self.vk_plate_voices.iter().enumerate() {
+            if v.active && v.note == note && self.vk_plate_voice_layer[i] == layer_idx {
+                return i;
+            }
+        }
+        for (i, v) in self.vk_plate_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        self.vk_plate_voices
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn select_drum_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
+        for (i, v) in self.drum_voices.iter().enumerate() {
+            if v.active && v.note == note && self.drum_voice_layer[i] == layer_idx {
+                return i;
+            }
+        }
+        for (i, v) in self.drum_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        self.drum_voices
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
     /// Renders `out_l.len()` stereo samples into `out_l` and `out_r` (overwriting them).
     /// Performs ZERO heap allocations.
     pub fn process_block(
@@ -1487,6 +1680,15 @@ impl DspEngine {
         let frames = out_l.len().min(out_r.len());
         if frames == 0 {
             return;
+        }
+
+        if macros.keyswitch_offset.is_none() && self.choke_held {
+            self.choke_held = false;
+            for v in self.vk_plate_voices.iter_mut() {
+                if v.active {
+                    v.set_choke(false);
+                }
+            }
         }
 
         let sr = self.sample_rate;
@@ -1602,6 +1804,10 @@ impl DspEngine {
             let mut send_l = [0.0_f32; MAX_LAYERS];
             let mut send_r = [0.0_f32; MAX_LAYERS];
 
+            for bus in self.bridge_buses.iter_mut() {
+                bus.advance_sample();
+            }
+
             for i in 0..MAX_POLYPHONY {
                 if self.wind_voices[i].active {
                     let li = (self.wind_voice_layer[i] as usize).min(MAX_LAYERS - 1);
@@ -1613,9 +1819,8 @@ impl DspEngine {
                 }
                 if self.bowed_voices[i].active {
                     let li = (self.bowed_voice_layer[i] as usize).min(MAX_LAYERS - 1);
-                    let tick_base = (n * 2) & (string_waveguide::BRIDGE_BUS_TICKS - 1);
                     let (dl, dr, sl, sr_s) =
-                        self.bowed_voices[i].render_sample(tick_base, &mut self.bridge_buses[li]);
+                        self.bowed_voices[i].render_sample(0, &mut self.bridge_buses[li]);
                     dry_l[li] += dl;
                     dry_r[li] += dr;
                     send_l[li] += sl;
@@ -1631,24 +1836,43 @@ impl DspEngine {
                     send_r[li] += sr_s;
                 }
             }
-            if self.mech_click.active {
-                let mc = self.mech_click.render_sample();
-                dry_l[0] += mc;
-                dry_r[0] += mc;
-                send_l[0] += mc * 0.25;
-                send_r[0] += mc * 0.25;
+            for i in 0..MAX_VK_VOICES {
+                if self.vk_plate_voices[i].active {
+                    let li = (self.vk_plate_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let (dl, dr) = self.vk_plate_voices[i].render_sample();
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    if layer_has_ir[li] {
+                        send_l[li] += dl * 0.35;
+                        send_r[li] += dr * 0.35;
+                    }
+                }
+            }
+            for i in 0..MAX_DRUM_VOICES {
+                if self.drum_voices[i].active {
+                    let li = (self.drum_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let (dl, dr) = self.drum_voices[i].render_sample();
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    if layer_has_ir[li] {
+                        send_l[li] += dl * 0.35;
+                        send_r[li] += dr * 0.35;
+                    }
+                }
             }
 
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
             for li in 0..MAX_LAYERS {
-                let (cl, cr) = if layer_has_ir[li] {
-                    self.body_convolvers[li].process_stereo(send_l[li], send_r[li])
-                } else {
-                    (0.0, 0.0)
-                };
+                // Always tick BodyConvolver so 12ms fade-outs complete cleanly when switching to a non-IR preset!
+                let (cl, cr) = self.body_convolvers[li].process_stereo(send_l[li], send_r[li]);
                 sum_l += (dry_l[li] + cl) * layer_gain_l[li];
                 sum_r += (dry_r[li] + cr) * layer_gain_r[li];
+            }
+            if self.mech_click.active {
+                let mc = self.mech_click.render_sample();
+                sum_l += mc;
+                sum_r += mc;
             }
 
             // Studio chamber reverb + 1850 Hz presence EQ bus
@@ -1703,6 +1927,30 @@ impl DspEngine {
             if v.active {
                 active_count += 1;
                 if !v.releasing && v.current_envelope_level() > 1.0e-3 {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+        for v in self.vk_plate_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if !v.releasing {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+        for v in self.drum_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if !v.releasing {
                     if v.note < 64 {
                         lo |= 1_u64 << v.note;
                     } else if v.note < 128 {
