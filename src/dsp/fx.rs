@@ -676,8 +676,10 @@ mod tests {
         fx.initialize(48_000.0);
 
         // 1. All-off bypass is identity
-        let mut p = FxRackParams::default();
-        p.reverb_on = false;
+        let mut p = FxRackParams {
+            reverb_on: false,
+            ..Default::default()
+        };
         let (bl, br) = fx.process_stereo(0.42, -0.27, &p);
         assert!((bl - 0.42).abs() < 1e-6 && (br + 0.27).abs() < 1e-6);
 
