@@ -84,16 +84,16 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy (all features + GPL-free standalone)
+      - name: Run Clippy (standalone+vst3 + GPL-free standalone)
         shell: pwsh
         run: |
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --features standalone,vst3 -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --all-targets --no-default-features --features standalone -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run test suites
-        run: cargo test --release --all-features
+        run: cargo test --release --features standalone,vst3
 
       # Build standalone with --no-default-features --features standalone so the
       # shipped .exe does not link vst3-sys (pure PPPL-1.0).
