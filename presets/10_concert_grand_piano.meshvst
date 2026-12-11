@@ -1,0 +1,515 @@
+{
+  "version": 3,
+  "meta": {
+    "schema": "meshvst/v3",
+    "exported_at": "2026-12-11T05:13:15.545Z",
+    "exporter": "physbox-mesh",
+    "scene_name": "Steel Piano String (C4 #1)",
+    "node_count": 28,
+    "solver_features": [
+      "mersenne_fletcher_string",
+      "felt_hammer_string_wg",
+      "bridge_admittance",
+      "fdtd_mono_ir",
+      "multi_string_bank"
+    ]
+  },
+  "id": "steel_piano_string_c4_1",
+  "name": "Concert Grand Piano (3D Spruce Soundboard)",
+  "category": "Strings",
+  "description": "Taut steel hammered string (806 mm, 48.18 N, f0 = 261.27 Hz) coupled to 186.526 L soundbox, exported from Mesh.",
+  "source_mesh_node": "piano_string_3",
+  "preview_png_base64": null,
+  "instrument_kind": "plucked_string",
+  "wind": null,
+  "bowed": null,
+  "modal": {
+    "fundamental_hz": 261.27,
+    "overtone_ratio": 2,
+    "regime": "tube",
+    "material": {
+      "label": "Music Wire (Steel)",
+      "density": 7850,
+      "modulus_gpa": 200,
+      "quality_q": 1450,
+      "brightness": 0.88
+    },
+    "contact_duration_sec": 0.00072,
+    "is_pluck": true,
+    "inharmonicity_b": 0.000006,
+    "pluck_pos": 0.133,
+    "strike_xi": 0,
+    "radiating_width_m": 0.12,
+    "mass_kg": 0.01,
+    "modes": [
+      {
+        "freq_hz": 261.27,
+        "gain": 0.1961,
+        "decay_sec": 4.0011
+      },
+      {
+        "freq_hz": 522.54,
+        "gain": 0.1464,
+        "decay_sec": 1.7294
+      },
+      {
+        "freq_hz": 783.82,
+        "gain": 0.1154,
+        "decay_sec": 0.8196
+      },
+      {
+        "freq_hz": 1045.12,
+        "gain": 0.086,
+        "decay_sec": 0.4148
+      },
+      {
+        "freq_hz": 1306.43,
+        "gain": 0.0576,
+        "decay_sec": 0.228
+      },
+      {
+        "freq_hz": 1567.77,
+        "gain": 0.0316,
+        "decay_sec": 0.1355
+      },
+      {
+        "freq_hz": 1829.14,
+        "gain": 0.0094,
+        "decay_sec": 0.086
+      },
+      {
+        "freq_hz": 2090.54,
+        "gain": 0.008,
+        "decay_sec": 0.0576
+      },
+      {
+        "freq_hz": 2351.98,
+        "gain": 0.0196,
+        "decay_sec": 0.0403
+      },
+      {
+        "freq_hz": 2613.46,
+        "gain": 0.0256,
+        "decay_sec": 0.04
+      },
+      {
+        "freq_hz": 2874.99,
+        "gain": 0.0263,
+        "decay_sec": 0.04
+      },
+      {
+        "freq_hz": 3136.57,
+        "gain": 0.0227,
+        "decay_sec": 0.04
+      },
+      {
+        "freq_hz": 75,
+        "gain": 0.18,
+        "decay_sec": 0.1188,
+        "fixed_body_mode": true
+      }
+    ],
+    "soundbox": {
+      "has_hollow_cavity": true,
+      "cavity_volume_litres": 186.526,
+      "port_count": 0,
+      "port_radius_mm": null,
+      "port_length_mm": null,
+      "top_plate_thickness_mm": 6.5,
+      "helmholtz_hz": null,
+      "helmholtz_q": 11,
+      "top_plate_hz": 75,
+      "body_mode_hz": 123.5,
+      "dipole_cancel_hz": 380,
+      "dipole_cancel_db": 0,
+      "bridge_hill_hz": 1960,
+      "bridge_hill_gain_db": 3.4,
+      "radiation_gain": 0.716
+    }
+  },
+  "string": {
+    "material": "steel",
+    "length_m": 0.8056,
+    "diameter_mm": 0.21,
+    "tension_n": 48.18,
+    "inharmonicity_b": 0.000006,
+    "pluck_pos": 0.133,
+    "fundamental_hz": 261.27,
+    "soundbox": {
+      "has_hollow_cavity": true,
+      "cavity_volume_litres": 186.526,
+      "port_count": 0,
+      "port_radius_mm": null,
+      "port_length_mm": null,
+      "top_plate_thickness_mm": 6.5,
+      "helmholtz_hz": null,
+      "helmholtz_q": 11,
+      "top_plate_hz": 75,
+      "body_mode_hz": 123.5,
+      "dipole_cancel_hz": 380,
+      "dipole_cancel_db": 0,
+      "bridge_hill_hz": 1960,
+      "bridge_hill_gain_db": 3.4,
+      "radiation_gain": 0.716
+    },
+    "waveguide": {
+      "excitation_type": "hammer",
+      "pitch_hz": 261.27,
+      "pluck_pos": 0.133,
+      "polarization_angle_deg": 18,
+      "inharmonicity_b": 0.000006,
+      "intrinsic_q": 1450,
+      "material_brightness": 0.88,
+      "bridge_coupling": 1,
+      "wave_impedance_z0": 0.1145,
+      "pitch_droop_frac": 0,
+      "pitch_droop_scale": 1,
+      "action_height_mm": 12,
+      "pick_width_frac": 0.005,
+      "radiation_gain": 0.716,
+      "unison_detune_cents": 1.6,
+      "sympathetic_resonance": 0.16,
+      "hammer_contact_sec": null,
+      "felt_hardness": null,
+      "felt_hysteresis": null,
+      "soundboard_bloom_ms": null,
+      "hammer_knock_gain": null
+    }
+  },
+  "membrane": null,
+  "nonlinear_plate": null,
+  "string_bank": [
+    {
+      "node_id": "piano_string_0",
+      "name": "Steel Piano String (C3 #1)",
+      "midi_note": 48,
+      "fundamental_hz": 130.63,
+      "material": "steel",
+      "length_m": 1.3104,
+      "diameter_mm": 0.26,
+      "tension_n": 48.85,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1427
+    },
+    {
+      "node_id": "piano_string_0_u1",
+      "name": "Steel Piano String (C3 #2)",
+      "midi_note": 48,
+      "fundamental_hz": 130.82,
+      "material": "steel",
+      "length_m": 1.3104,
+      "diameter_mm": 0.26,
+      "tension_n": 48.99,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1429
+    },
+    {
+      "node_id": "piano_string_0_u2",
+      "name": "Steel Piano String (C3 #3)",
+      "midi_note": 48,
+      "fundamental_hz": 131,
+      "material": "steel",
+      "length_m": 1.3104,
+      "diameter_mm": 0.26,
+      "tension_n": 49.13,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1431
+    },
+    {
+      "node_id": "piano_string_1",
+      "name": "Steel Piano String (E3 #1)",
+      "midi_note": 52,
+      "fundamental_hz": 164.58,
+      "material": "steel",
+      "length_m": 1.1426,
+      "diameter_mm": 0.23,
+      "tension_n": 46.13,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1227
+    },
+    {
+      "node_id": "piano_string_1_u1",
+      "name": "Steel Piano String (E3 #2)",
+      "midi_note": 52,
+      "fundamental_hz": 164.81,
+      "material": "steel",
+      "length_m": 1.1426,
+      "diameter_mm": 0.23,
+      "tension_n": 46.26,
+      "inharmonicity_b": 0.000004,
+      "wave_impedance_z0": 0.1228
+    },
+    {
+      "node_id": "piano_string_1_u2",
+      "name": "Steel Piano String (E3 #3)",
+      "midi_note": 52,
+      "fundamental_hz": 165.06,
+      "material": "steel",
+      "length_m": 1.1426,
+      "diameter_mm": 0.23,
+      "tension_n": 46.4,
+      "inharmonicity_b": 0.000004,
+      "wave_impedance_z0": 0.123
+    },
+    {
+      "node_id": "piano_string_2",
+      "name": "Steel Piano String (G3 #1)",
+      "midi_note": 55,
+      "fundamental_hz": 195.74,
+      "material": "steel",
+      "length_m": 1.0036,
+      "diameter_mm": 0.22,
+      "tension_n": 46.06,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1172
+    },
+    {
+      "node_id": "piano_string_2_u1",
+      "name": "Steel Piano String (G3 #2)",
+      "midi_note": 55,
+      "fundamental_hz": 195.99,
+      "material": "steel",
+      "length_m": 1.0036,
+      "diameter_mm": 0.22,
+      "tension_n": 46.18,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1174
+    },
+    {
+      "node_id": "piano_string_2_u2",
+      "name": "Steel Piano String (G3 #3)",
+      "midi_note": 55,
+      "fundamental_hz": 196.29,
+      "material": "steel",
+      "length_m": 1.0036,
+      "diameter_mm": 0.22,
+      "tension_n": 46.32,
+      "inharmonicity_b": 0.000005,
+      "wave_impedance_z0": 0.1176
+    },
+    {
+      "node_id": "piano_string_3",
+      "name": "Steel Piano String (C4 #1)",
+      "midi_note": 60,
+      "fundamental_hz": 261.27,
+      "material": "steel",
+      "length_m": 0.8056,
+      "diameter_mm": 0.21,
+      "tension_n": 48.18,
+      "inharmonicity_b": 0.000006,
+      "wave_impedance_z0": 0.1145
+    },
+    {
+      "node_id": "piano_string_3_u1",
+      "name": "Steel Piano String (C4 #2)",
+      "midi_note": 60,
+      "fundamental_hz": 261.62,
+      "material": "steel",
+      "length_m": 0.8056,
+      "diameter_mm": 0.21,
+      "tension_n": 48.31,
+      "inharmonicity_b": 0.000006,
+      "wave_impedance_z0": 0.1146
+    },
+    {
+      "node_id": "piano_string_3_u2",
+      "name": "Steel Piano String (C4 #3)",
+      "midi_note": 60,
+      "fundamental_hz": 262.03,
+      "material": "steel",
+      "length_m": 0.8056,
+      "diameter_mm": 0.21,
+      "tension_n": 48.46,
+      "inharmonicity_b": 0.000006,
+      "wave_impedance_z0": 0.1148
+    },
+    {
+      "node_id": "piano_string_4",
+      "name": "Steel Piano String (E4 #1)",
+      "midi_note": 64,
+      "fundamental_hz": 329.18,
+      "material": "steel",
+      "length_m": 0.648,
+      "diameter_mm": 0.21,
+      "tension_n": 49.49,
+      "inharmonicity_b": 0.000009,
+      "wave_impedance_z0": 0.116
+    },
+    {
+      "node_id": "piano_string_4_u1",
+      "name": "Steel Piano String (E4 #2)",
+      "midi_note": 64,
+      "fundamental_hz": 329.62,
+      "material": "steel",
+      "length_m": 0.648,
+      "diameter_mm": 0.21,
+      "tension_n": 49.62,
+      "inharmonicity_b": 0.000009,
+      "wave_impedance_z0": 0.1162
+    },
+    {
+      "node_id": "piano_string_4_u2",
+      "name": "Steel Piano String (E4 #3)",
+      "midi_note": 64,
+      "fundamental_hz": 330.11,
+      "material": "steel",
+      "length_m": 0.648,
+      "diameter_mm": 0.21,
+      "tension_n": 49.77,
+      "inharmonicity_b": 0.000009,
+      "wave_impedance_z0": 0.1163
+    },
+    {
+      "node_id": "piano_string_5",
+      "name": "Steel Piano String (G4 #1)",
+      "midi_note": 67,
+      "fundamental_hz": 391.45,
+      "material": "steel",
+      "length_m": 0.52,
+      "diameter_mm": 0.22,
+      "tension_n": 49.46,
+      "inharmonicity_b": 0.000017,
+      "wave_impedance_z0": 0.1215
+    },
+    {
+      "node_id": "piano_string_5_u1",
+      "name": "Steel Piano String (G4 #2)",
+      "midi_note": 67,
+      "fundamental_hz": 392.01,
+      "material": "steel",
+      "length_m": 0.52,
+      "diameter_mm": 0.22,
+      "tension_n": 49.6,
+      "inharmonicity_b": 0.000017,
+      "wave_impedance_z0": 0.1217
+    },
+    {
+      "node_id": "piano_string_5_u2",
+      "name": "Steel Piano String (G4 #3)",
+      "midi_note": 67,
+      "fundamental_hz": 392.6,
+      "material": "steel",
+      "length_m": 0.52,
+      "diameter_mm": 0.22,
+      "tension_n": 49.75,
+      "inharmonicity_b": 0.000017,
+      "wave_impedance_z0": 0.1218
+    }
+  ],
+  "bridge_admittance": {
+    "body_id": "grand_piano_soundbox",
+    "signature": "grand_piano_soundbox|softwood|||0|0|1||||spruce_soundboard_body:box:u:0.5824,0.768,0.0768:0,0.128,0::::::::|spruce_open_underside:box:difference:0.5504,0.736,0.0808:0,0.128,-0.0105::::::::|piano_bridge/0,0,0///hardwood::1/bridge_saddle_0:box:u:0.0448,0.0256,0.0128:-0.4,0.768,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_0:capsule:u:0.0134::::-0.4,0.768,0.0896,-0.24,0.608,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_1:box:u:0.0448,0.0256,0.0128:-0.24,0.608,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_1:capsule:u:0.0134::::-0.24,0.608,0.0896,-0.08000000000000002,0.464,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_2:box:u:0.0448,0.0256,0.0128:-0.08000000000000002,0.464,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_2:capsule:u:0.0134::::-0.08000000000000002,0.464,0.0896,0.08000000000000002,0.272,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_3:box:u:0.0448,0.0256,0.0128:0.08000000000000002,0.272,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_3:capsule:u:0.0134::::0.08000000000000002,0.272,0.0896,0.24,0.112,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_4:box:u:0.0448,0.0256,0.0128:0.24,0.112,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_4:capsule:u:0.0134::::0.24,0.112,0.0896,0.4,-0.016,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_5:box:u:0.0448,0.0256,0.0128:0.4,-0.016,0.0896::::::0:0:|piano_agraffe_bar/0,-0.576,0///softMetal::1/agraffe_bar_saddle:box:u:0.528,0.0192,0.0128:0,0,0.0896::::::0:0:|9.000:450:115|nobridge|||1,3,1",
+    "base_mobility_m_per_ns": 0.00466,
+    "modes": [
+      {
+        "freq_hz": 49.47,
+        "q": 2.5,
+        "admittance_gain": 0.00112,
+        "mobility_m_per_ns": 0.00975
+      },
+      {
+        "freq_hz": 130.94,
+        "q": 9.73,
+        "admittance_gain": 0.0012,
+        "mobility_m_per_ns": 0.01049
+      },
+      {
+        "freq_hz": 203.45,
+        "q": 13.37,
+        "admittance_gain": 0.00073,
+        "mobility_m_per_ns": 0.00637
+      },
+      {
+        "freq_hz": 236.33,
+        "q": 8.97,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.0037
+      },
+      {
+        "freq_hz": 293.78,
+        "q": 12,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.00208
+      },
+      {
+        "freq_hz": 317.31,
+        "q": 12.08,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.00252
+      },
+      {
+        "freq_hz": 400.89,
+        "q": 7.04,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.0013
+      },
+      {
+        "freq_hz": 479.41,
+        "q": 23.09,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.0016
+      },
+      {
+        "freq_hz": 684.02,
+        "q": 28.66,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.00162
+      },
+      {
+        "freq_hz": 1259.95,
+        "q": 45,
+        "admittance_gain": 0.0005,
+        "mobility_m_per_ns": 0.00182
+      }
+    ]
+  },
+  "body_ir": {
+    "sample_rate": 48000,
+    "channels": 1,
+    "tap_count": 4096,
+    "radiation_gain": 0.716,
+    "signature": "grand_piano_soundbox|softwood|||0|0|1||||spruce_soundboard_body:box:u:0.5824,0.768,0.0768:0,0.128,0::::::::|spruce_open_underside:box:difference:0.5504,0.736,0.0808:0,0.128,-0.0105::::::::|piano_bridge/0,0,0///hardwood::1/bridge_saddle_0:box:u:0.0448,0.0256,0.0128:-0.4,0.768,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_0:capsule:u:0.0134::::-0.4,0.768,0.0896,-0.24,0.608,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_1:box:u:0.0448,0.0256,0.0128:-0.24,0.608,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_1:capsule:u:0.0134::::-0.24,0.608,0.0896,-0.08000000000000002,0.464,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_2:box:u:0.0448,0.0256,0.0128:-0.08000000000000002,0.464,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_2:capsule:u:0.0134::::-0.08000000000000002,0.464,0.0896,0.08000000000000002,0.272,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_3:box:u:0.0448,0.0256,0.0128:0.08000000000000002,0.272,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_3:capsule:u:0.0134::::0.08000000000000002,0.272,0.0896,0.24,0.112,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_4:box:u:0.0448,0.0256,0.0128:0.24,0.112,0.0896::::::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_rib_4:capsule:u:0.0134::::0.24,0.112,0.0896,0.4,-0.016,0.0896:::0:0:|piano_bridge/0,0,0///hardwood::1/bridge_saddle_5:box:u:0.0448,0.0256,0.0128:0.4,-0.016,0.0896::::::0:0:|piano_agraffe_bar/0,-0.576,0///softMetal::1/agraffe_bar_saddle:box:u:0.528,0.0192,0.0128:0,0,0.0896::::::0:0:|9.000:450:115|nobridge|||1,3,1",
+    "f32_base64": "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"
+  },
+  "voicing": {
+    "soundboard_wet_mix": 0.68,
+    "inharmonicity_scale": 1,
+    "pluck_pos": 0.133,
+    "polarization_angle_deg": 18,
+    "action_height_mm": 12,
+    "unison_detune_cents": 1.6,
+    "sympathetic_resonance": 0.16,
+    "felt_hardness": 1,
+    "felt_hysteresis": 0.0005,
+    "soundboard_bloom_ms": 20,
+    "hammer_knock_gain": 0.007
+  },
+  "default_articulation": "mallet_strike",
+  "keyswitches": [
+    {
+      "midi_note": 24,
+      "mode": "bow"
+    },
+    {
+      "midi_note": 25,
+      "mode": "pluck"
+    },
+    {
+      "midi_note": 26,
+      "mode": "mallet_strike"
+    },
+    {
+      "midi_note": 27,
+      "mode": "sul_ponticello"
+    },
+    {
+      "midi_note": 28,
+      "mode": "sul_tasto"
+    }
+  ],
+  "tags": [
+    "string",
+    "hammer",
+    "soundbox"
+  ]
+}

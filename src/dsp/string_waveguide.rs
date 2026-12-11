@@ -321,6 +321,10 @@ pub struct StringWaveguideVoice {
     pub velocity: f32,
     pub age_samples: u64,
     pub last_regime: BowedRegime,
+    /// Per-voice unison gain multiplier (`1.0` for single string, `0.58` for 3-string trichord piano course).
+    pub unison_gain_scale: f32,
+    /// Per-voice unison detune multiplier (`1.0`, `1.0 - d`, `1.0 + d`).
+    pub unison_pitch_mult: f32,
     pan_l: f32,
     pan_r: f32,
     has_body_ir: bool,
@@ -392,6 +396,7 @@ pub struct StringWaveguideVoice {
     hammer_active: bool,
     hammer_y: f64,
     hammer_v: f64,
+    hammer_v0: f64,
     string_strike_y: f64,
     hammer_k: f64,
     hammer_inv_m: f64,
@@ -404,6 +409,9 @@ pub struct StringWaveguideVoice {
     knock_decay: f64,
     knock_phase: f64,
     knock_inc: f64,
+    felt_transient_env: f64,
+    felt_transient_decay: f64,
+    felt_transient_lp: f64,
 
     // Lifecycle & de-click
     energy_env: f64,
@@ -449,6 +457,8 @@ impl StringWaveguideVoice {
             velocity: 0.0,
             age_samples: 0,
             last_regime: BowedRegime::Silent,
+            unison_gain_scale: 1.0,
+            unison_pitch_mult: 1.0,
             pan_l: pan_rad.cos() * std::f32::consts::SQRT_2,
             pan_r: pan_rad.sin() * std::f32::consts::SQRT_2,
             has_body_ir: false,
@@ -509,10 +519,11 @@ impl StringWaveguideVoice {
             hammer_active: false,
             hammer_y: 0.0,
             hammer_v: 0.0,
+            hammer_v0: 0.75,
             string_strike_y: 0.0,
             hammer_k: 0.0,
             hammer_inv_m: 0.0,
-            hammer_p: 2.45,
+            hammer_p: 2.75,
             hammer_alpha: 0.0005,
             hammer_z0: 0.30,
             hammer_ticks: 0,
@@ -521,6 +532,9 @@ impl StringWaveguideVoice {
             knock_decay: 0.999,
             knock_phase: 0.0,
             knock_inc: 0.01,
+            felt_transient_env: 0.0,
+            felt_transient_decay: 0.99,
+            felt_transient_lp: 0.0,
             energy_env: 0.0,
             silencing: false,
             silence_fade: 1.0,
@@ -576,6 +590,9 @@ impl StringWaveguideVoice {
         self.bow_engaged = false;
         self.pluck_active = false;
         self.hammer_active = false;
+        self.knock_env = 0.0;
+        self.felt_transient_env = 0.0;
+        self.felt_transient_lp = 0.0;
         self.age_samples = 0;
         self.reset_waveguide_state();
     }
@@ -850,21 +867,24 @@ impl StringWaveguideVoice {
                     let bloom_sec = clamp_finite(patch.soundboard_bloom_ms as f64, 2.0, 45.0, 18.0) * 0.001;
                     let knock_gain = clamp_finite(patch.hammer_knock_gain as f64, 0.0, 0.05, 0.008);
 
-                    let mass_ratio = (0.52 * (261.63 / pitch.max(55.0)).powf(0.16)).clamp(0.35, 0.70);
+                    let mass_ratio = (0.48 * (261.63 / pitch.max(55.0)).powf(0.15)).clamp(0.32, 0.68);
                     let m_hammer = (m_string * mass_ratio).max(1e-5);
-                    let p_exp = 2.45;
-                    let v0 = (vel * 1.15).clamp(0.15, 2.6);
-                    let treble_boost = (pitch / 261.63).max(1.0).powf(0.42);
-                    let target_tau = ((0.28 / felt_hardness)
+                    // Real piano wool felt power-law stiffness (p ~ 2.75) yields strong velocity-dependent brightening:
+                    // pp strikes have long, round contact (warm fundamental), ff strikes compress sharply (bright bite).
+                    let p_exp = 2.75;
+                    let v0 = (vel * 1.10).clamp(0.14, 2.6);
+                    let reg_curve = (pitch.max(55.0) / 261.63).powf(0.28);
+                    let target_tau = ((0.21 / felt_hardness)
                         * period_sec
-                        * treble_boost
-                        * (0.75 / v0).powf(0.21))
-                    .clamp(0.00075, 0.0055);
+                        * reg_curve
+                        * (0.68 / v0).powf(0.44))
+                    .clamp(0.00028, 0.0040);
                     let k_felt = m_hammer * (3.1 / target_tau).powf(p_exp + 1.0) * v0.powf(1.0 - p_exp);
 
                     self.hammer_active = true;
                     self.hammer_y = 0.0;
                     self.hammer_v = v0;
+                    self.hammer_v0 = v0;
                     self.string_strike_y = 0.0;
                     self.hammer_k = k_felt;
                     self.hammer_inv_m = 1.0 / m_hammer;
@@ -873,10 +893,16 @@ impl StringWaveguideVoice {
                     self.hammer_z0 = z0_eff;
                     self.hammer_ticks = 0;
                     self.hammer_max_ticks = (0.015 * os_rate).round() as u32;
+                    // Warm wooden soundboard thump (~16 ms) + crisp broadband felt-on-wire attack transient (~3.8 ms)
                     self.knock_env = vel * knock_gain;
-                    self.knock_decay = (-1.0 / (0.018 * os_rate)).exp();
+                    self.knock_decay = (-1.0 / (0.016 * os_rate)).exp();
                     self.knock_phase = 0.0;
                     self.knock_inc = TAU * (115.0 + 0.12 * pitch.min(600.0)) / os_rate;
+                    self.felt_transient_env = vel.max(0.0).powf(1.55)
+                        * (knock_gain * 3.8)
+                        * (0.7 + felt_hardness * 0.5).min(1.6);
+                    self.felt_transient_decay = (-1.0 / (0.0038 * os_rate)).exp();
+                    self.felt_transient_lp = 0.0;
                     if !is_same_note_hammer_restrike {
                         self.pluck_ramp_len = ((bloom_sec * self.sample_rate).round() as u32).max(24);
                     }
@@ -885,6 +911,7 @@ impl StringWaveguideVoice {
                     // 2-polarization triangular initial-displacement pluck (zero DC)
                     self.hammer_active = false;
                     self.knock_env = 0.0;
+                    self.felt_transient_env = 0.0;
                     let pol_angle = clamp_finite(patch.polarization_angle_rad as f64, 0.0, PI * 0.5, 0.62);
                     let pick_w = clamp_finite(patch.pick_width_frac as f64, 0.002, 0.12, 0.016);
                     let amp_v = vel * pol_angle.cos();
@@ -1283,22 +1310,33 @@ impl StringWaveguideVoice {
             let mut dv = 0.0_f64;
 
             if is_hammer && self.hammer_active {
-                let delta = self.hammer_y - self.string_strike_y;
-                if delta > 0.0 {
-                    let d_delta = self.hammer_v - vh;
-                    let loss_term = (1.0 + self.hammer_alpha * d_delta).clamp(0.15, 2.2);
-                    let mut f_h = self.hammer_k * delta.powf(self.hammer_p) * loss_term;
-                    let max_f = 1.8 * self.hammer_z0 * (self.hammer_v.abs() + vh.abs() + 0.5);
-                    if f_h > max_f {
-                        f_h = max_f;
+                // 4x sub-stepped 1-DOF Hunt-Crossley felt ODE during the ~1-3 ms contact window:
+                // prevents peak-force clipping on loud ff strikes while costing zero steady-state CPU.
+                let sub_dt = dt_os * 0.25;
+                let max_f = 14.0 * self.hammer_z0 * (self.hammer_v0 + 0.5);
+                let mut dv_sum = 0.0_f64;
+                let mut last_delta = self.hammer_y - self.string_strike_y;
+                for _ in 0..4 {
+                    let delta = self.hammer_y - self.string_strike_y;
+                    last_delta = delta;
+                    let mut sub_dv = 0.0_f64;
+                    if delta > 0.0 {
+                        let d_delta = self.hammer_v - vh;
+                        let loss_term = (1.0 + self.hammer_alpha * d_delta).clamp(0.15, 2.2);
+                        let mut f_h = self.hammer_k * delta.powf(self.hammer_p) * loss_term;
+                        if f_h > max_f {
+                            f_h = max_f;
+                        }
+                        sub_dv = f_h / (2.0 * self.hammer_z0);
+                        self.hammer_v -= f_h * self.hammer_inv_m * sub_dt;
                     }
-                    dv = f_h / (2.0 * self.hammer_z0);
-                    self.hammer_v -= f_h * self.hammer_inv_m * dt_os;
+                    self.hammer_y += self.hammer_v * sub_dt;
+                    self.string_strike_y = self.string_strike_y * 0.9999 + (vh + sub_dv) * sub_dt;
+                    dv_sum += sub_dv;
                 }
-                self.hammer_y += self.hammer_v * dt_os;
-                self.string_strike_y = self.string_strike_y * 0.9996 + (vh + dv) * dt_os;
+                dv = dv_sum * 0.25;
                 self.hammer_ticks += 1;
-                if (delta < -1e-5 && self.hammer_v < 0.0 && self.hammer_ticks > 24)
+                if (last_delta < -1e-5 && self.hammer_v < 0.0 && self.hammer_ticks > 24)
                     || self.hammer_ticks >= self.hammer_max_ticks
                 {
                     self.hammer_active = false;
@@ -1360,6 +1398,13 @@ impl StringWaveguideVoice {
                 self.knock_phase += self.knock_inc;
                 self.knock_env *= self.knock_decay;
             }
+            if self.felt_transient_env > 1e-5 {
+                // Band-limited felt-on-string crisp attack transient (~2-6 kHz) for tactile mf/ff immediacy
+                let raw_n = self.next_noise();
+                self.felt_transient_lp += 0.42 * (raw_n - self.felt_transient_lp);
+                knock_s += self.felt_transient_env * (self.felt_transient_lp - 0.35 * raw_n * 0.25);
+                self.felt_transient_env *= self.felt_transient_decay;
+            }
             let raw_bridge = if is_pluck_mode {
                 if is_hammer {
                     (v_at_bridge + 0.56 * vp_in) * 0.62 + knock_s
@@ -1412,7 +1457,19 @@ impl StringWaveguideVoice {
 
         if is_pluck_mode && self.pluck_ramp_pos < self.pluck_ramp_len {
             let t = self.pluck_ramp_pos as f64 / self.pluck_ramp_len.max(1) as f64;
-            s_out *= 0.5 - 0.5 * (PI * t).cos();
+            if is_hammer {
+                // Short 1.5 ms anti-click onset + gentle soundboard bloom floor (0.45 -> 1.0) so crisp hammer attack is never muted
+                let click_len = ((0.0015 * self.sample_rate).round() as u32).max(12);
+                let click_env = if self.pluck_ramp_pos < click_len {
+                    0.5 - 0.5 * (PI * (self.pluck_ramp_pos as f64 / click_len as f64)).cos()
+                } else {
+                    1.0
+                };
+                let bloom_env = 0.45 + 0.55 * (0.5 - 0.5 * (PI * t).cos());
+                s_out *= click_env * bloom_env;
+            } else {
+                s_out *= 0.5 - 0.5 * (PI * t).cos();
+            }
             self.pluck_ramp_pos += 1;
         }
         if self.prev_tail != 0.0 {
@@ -1437,10 +1494,16 @@ impl StringWaveguideVoice {
         }
 
         self.last_out = s_out;
-        let mono = (s_out * 0.85) as f32;
+        let mono = (s_out * 0.85) as f32 * self.unison_gain_scale;
         if self.has_body_ir {
-            let dry = mono * 0.26;
-            let send = mono * 1.35;
+            // Exact `modalAudioWorklet.ts` lines 2518-2519 dry/wet soundboard radiation balance!
+            let (dry_g, send_g) = match self.mode {
+                StringExcitationMode::Hammer => (0.22_f32, 1.38_f32),
+                StringExcitationMode::Pluck => (0.35_f32, 1.55_f32),
+                StringExcitationMode::Bow => (0.26_f32, 1.35_f32),
+            };
+            let dry = mono * dry_g;
+            let send = mono * send_g;
             (dry * self.pan_l, dry * self.pan_r, send * self.pan_l, send * self.pan_r)
         } else {
             (mono * self.pan_l, mono * self.pan_r, 0.0, 0.0)

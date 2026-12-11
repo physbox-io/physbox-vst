@@ -1,0 +1,171 @@
+{
+  "version": 3,
+  "meta": {
+    "schema": "meshvst/v3",
+    "exported_at": "2026-12-11T05:13:16.517Z",
+    "exporter": "physbox-mesh",
+    "scene_name": "Thin B20 Bronze Crash Cymbal",
+    "node_count": 11,
+    "solver_features": [
+      "legendre_rayleigh_ritz",
+      "vk_nonlinear_plate"
+    ]
+  },
+  "id": "thin_b20_bronze_crash_cymbal",
+  "name": "B20 Cast Bronze 18\" Crash Cymbal",
+  "category": "Percussion",
+  "description": "Soft metal (Aluminium / Brass) plate resonator (f0 = 350.26 Hz, overtone ratio 1.447x, 4 modes) exported from Mesh 3D modal solver.",
+  "source_mesh_node": "crash_cymbal",
+  "preview_png_base64": null,
+  "instrument_kind": "modal_percussion",
+  "wind": null,
+  "bowed": null,
+  "modal": {
+    "fundamental_hz": 350.26,
+    "overtone_ratio": 1.447,
+    "regime": "plate",
+    "material": {
+      "label": "Soft metal (Aluminium / Brass)",
+      "density": 8600,
+      "modulus_gpa": 69,
+      "quality_q": 780,
+      "brightness": 0.82
+    },
+    "contact_duration_sec": 0.000793,
+    "is_pluck": false,
+    "inharmonicity_b": 0,
+    "pluck_pos": 0.5,
+    "strike_xi": 0,
+    "radiating_width_m": 0.3133,
+    "mass_kg": 1.1681,
+    "raw_freqs_hz": [
+      350.26,
+      506.82,
+      555.69,
+      887.49
+    ],
+    "raw_base_gains": [
+      1,
+      0.64,
+      0.4,
+      0.24
+    ],
+    "mode_vectors": [
+      [
+        0,
+        0.20414,
+        0,
+        0.77041,
+        0,
+        0.03485,
+        0,
+        -0.00815,
+        0,
+        0.0104,
+        0,
+        -0.01164
+      ],
+      [
+        0.10758,
+        0,
+        0.81636,
+        0,
+        0.10215,
+        0,
+        -0.03655,
+        0,
+        0.02026,
+        0,
+        -0.0098,
+        0
+      ],
+      [
+        0.10553,
+        0,
+        0.80318,
+        0,
+        0.11433,
+        0,
+        -0.03866,
+        0,
+        0.01787,
+        0,
+        -0.00226,
+        0
+      ],
+      [
+        0.03505,
+        0,
+        0.18108,
+        0,
+        0.6756,
+        0,
+        0.13762,
+        0,
+        -0.04597,
+        0,
+        0.01663,
+        0
+      ]
+    ],
+    "modes": [
+      {
+        "freq_hz": 350.26,
+        "gain": 1.004,
+        "decay_sec": 4.8982
+      },
+      {
+        "freq_hz": 506.82,
+        "gain": 0.592,
+        "decay_sec": 1.1877
+      },
+      {
+        "freq_hz": 555.69,
+        "gain": 0.359,
+        "decay_sec": 0.3675
+      },
+      {
+        "freq_hz": 887.49,
+        "gain": 0.158,
+        "decay_sec": 0.1095
+      }
+    ],
+    "soundbox": null
+  },
+  "string": null,
+  "membrane": null,
+  "nonlinear_plate": {
+    "crash_sensitivity": 2.5,
+    "bloom_delay_ms": 65,
+    "pitch_glide_cents": 32,
+    "shimmer_mix": 0.88,
+    "arch_ratio": 0.12
+  },
+  "string_bank": [],
+  "bridge_admittance": null,
+  "body_ir": null,
+  "voicing": {
+    "soundboard_wet_mix": 0,
+    "inharmonicity_scale": 1
+  },
+  "default_articulation": "perc_mallet",
+  "keyswitches": [
+    {
+      "midi_note": 24,
+      "mode": "perc_mallet"
+    },
+    {
+      "midi_note": 25,
+      "mode": "perc_hard_stick"
+    },
+    {
+      "midi_note": 26,
+      "mode": "perc_choke",
+      "momentary": true
+    }
+  ],
+  "tags": [
+    "cymbal",
+    "vk_plate"
+  ]
+}

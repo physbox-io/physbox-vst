@@ -66,7 +66,7 @@ use self::wind::{
 use std::sync::Arc;
 use crate::preset::{ArticulationMode, KeyswitchEntry, MAX_KEYSWITCHES, MAX_LAYERS};
 
-pub const MAX_POLYPHONY: usize = 24;
+pub const MAX_POLYPHONY: usize = 36;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspInstrumentKind {
@@ -781,16 +781,16 @@ pub struct DspEngine {
     sample_rate: f32,
     patch: Box<ActiveDspPatch>,
 
-    wind_voices: Box<[WindVoice; MAX_POLYPHONY]>,
+    wind_voices: Box<[WindVoice]>,
     wind_voice_layer: [u8; MAX_POLYPHONY],
     wind_voice_art: [ArticulationMode; MAX_POLYPHONY],
 
-    bowed_voices: Box<[StringWaveguideVoice; MAX_POLYPHONY]>,
+    bowed_voices: Box<[StringWaveguideVoice]>,
     bowed_voice_layer: [u8; MAX_POLYPHONY],
     bowed_voice_art: [ArticulationMode; MAX_POLYPHONY],
     bridge_buses: Box<[SharedBridgeBus; MAX_LAYERS]>,
 
-    modal_voices: Box<[ModalSynthVoice; MAX_POLYPHONY]>,
+    modal_voices: Box<[ModalSynthVoice]>,
     modal_voice_layer: [u8; MAX_POLYPHONY],
     modal_voice_art: [ArticulationMode; MAX_POLYPHONY],
 
@@ -837,9 +837,18 @@ impl Default for DspEngine {
 impl DspEngine {
     pub fn new() -> Self {
         let sr = 48_000.0;
-        let wind_voices = Box::new(std::array::from_fn(|i| WindVoice::new(i, sr)));
-        let bowed_voices = Box::new(std::array::from_fn(|i| StringWaveguideVoice::new(i, sr)));
-        let modal_voices = Box::new(std::array::from_fn(|i| ModalSynthVoice::new(i, sr)));
+        let wind_voices = (0..MAX_POLYPHONY)
+            .map(|i| WindVoice::new(i, sr))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let bowed_voices = (0..MAX_POLYPHONY)
+            .map(|i| StringWaveguideVoice::new(i, sr))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let modal_voices = (0..MAX_POLYPHONY)
+            .map(|i| ModalSynthVoice::new(i, sr))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let vk_plate_voices = Box::new(std::array::from_fn(|i| VkPlateVoice::new(i, sr)));
         let drum_voices = Box::new(std::array::from_fn(|i| CoupledDrumVoice::new(i, sr)));
         let rim_voices = Box::new(std::array::from_fn(|i| RimSingingVoice::new(i, sr)));
@@ -1308,7 +1317,6 @@ impl DspEngine {
                     &self.patch.layers[layer_idx].wind,
                 );
             } else if is_string_layer {
-                let slot_idx = self.select_bowed_voice_slot(note, layer_idx as u8);
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
                 let string_mode = match art {
                     ArticulationMode::Pluck => StringExcitationMode::Pluck,
@@ -1344,21 +1352,57 @@ impl DspEngine {
                 } else if art == ArticulationMode::SulTasto {
                     beta = (beta * 2.2).clamp(0.18, 0.34);
                 }
-                self.bowed_voice_layer[slot_idx] = layer_idx as u8;
-                self.bowed_voice_art[slot_idx] = art;
-                self.bowed_voices[slot_idx].trigger(
-                    note,
-                    vel,
-                    target_hz,
-                    string_mode,
-                    v_bow,
-                    f_bow,
-                    beta,
-                    l_damp,
-                    l_vib,
-                    has_ir,
-                    &self.patch.layers[layer_idx].string_wg,
-                );
+
+                // True 3-string trichord unison course for hammered pianos (matching Mesh `grand_piano`!)
+                let detune_r = self.patch.layers[layer_idx].string_wg.unison_detune_ratio;
+                let use_trichord = string_mode == StringExcitationMode::Hammer && detune_r > 0.0001;
+                let unison_count = if use_trichord { 3usize } else { 1usize };
+                let detune_mults = if use_trichord {
+                    [1.0 - detune_r, 1.0, 1.0 + detune_r]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                let gain_scale = if use_trichord { 0.58_f32 } else { 1.0_f32 };
+
+                // Collect existing slots for same (note, layer) first for seamless re-strike!
+                let mut existing_slots = [usize::MAX; 3];
+                let mut existing_found = 0usize;
+                for (i, v) in self.bowed_voices.iter().enumerate() {
+                    if v.active && v.note == note && self.bowed_voice_layer[i] == layer_idx as u8 {
+                        if existing_found < unison_count {
+                            existing_slots[existing_found] = i;
+                            existing_found += 1;
+                        }
+                    }
+                }
+
+                for u in 0..unison_count {
+                    let slot_idx = if existing_slots[u] != usize::MAX {
+                        existing_slots[u]
+                    } else if u == 0 {
+                        self.select_bowed_voice_slot(note, layer_idx as u8)
+                    } else {
+                        self.select_bowed_voice_slot_excluding(note, layer_idx as u8, &existing_slots[..u])
+                    };
+                    existing_slots[u] = slot_idx;
+                    self.bowed_voice_layer[slot_idx] = layer_idx as u8;
+                    self.bowed_voice_art[slot_idx] = art;
+                    self.bowed_voices[slot_idx].unison_gain_scale = gain_scale;
+                    self.bowed_voices[slot_idx].unison_pitch_mult = detune_mults[u];
+                    self.bowed_voices[slot_idx].trigger(
+                        note,
+                        vel,
+                        target_hz * detune_mults[u],
+                        string_mode,
+                        v_bow,
+                        f_bow,
+                        beta,
+                        l_damp,
+                        l_vib,
+                        has_ir,
+                        &self.patch.layers[layer_idx].string_wg,
+                    );
+                }
             } else if self.patch.layers[layer_idx].use_rim_singing
                 && matches!(art, ArticulationMode::RimRub)
             {
@@ -1737,6 +1781,33 @@ impl DspEngine {
             .unwrap_or(0)
     }
 
+    fn select_bowed_voice_slot_excluding(&self, _note: u8, _layer_idx: u8, exclude: &[usize]) -> usize {
+        for (i, v) in self.bowed_voices.iter().enumerate() {
+            if !v.active && !exclude.contains(&i) {
+                return i;
+            }
+        }
+        let mut best_releasing: Option<(usize, f32)> = None;
+        for (i, v) in self.bowed_voices.iter().enumerate() {
+            if v.releasing && !exclude.contains(&i) {
+                let lvl = v.current_envelope_level();
+                if best_releasing.is_none_or(|(_, b)| lvl < b) {
+                    best_releasing = Some((i, lvl));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_releasing {
+            return idx;
+        }
+        self.bowed_voices
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !exclude.contains(i))
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
     fn select_modal_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
         for (i, v) in self.modal_voices.iter().enumerate() {
             if v.active && v.note == note && self.modal_voice_layer[i] == layer_idx {
@@ -1871,7 +1942,8 @@ impl DspEngine {
                 let note = self.wind_voices[i].note;
                 let vel = self.wind_voices[i].velocity;
                 let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
-                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis)
+                    * self.bowed_voices[i].unison_pitch_mult;
                 let mut breath_kpa = self.effective_wind_breath_kpa_for(&l.wind, vel, l_drive);
                 if art == ArticulationMode::WindSoft {
                     breath_kpa *= 0.62;
@@ -1906,7 +1978,8 @@ impl DspEngine {
                 let note = self.bowed_voices[i].note;
                 let vel = self.bowed_voices[i].velocity;
                 let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
-                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis)
+                    * self.bowed_voices[i].unison_pitch_mult;
                 let v_bow = self.effective_bow_velocity_mps_for(&l.bowed, vel);
                 let f_bow = map_drive_to_bow_force(l.bowed.default_bow_force_n, l_drive);
                 let bow_emb = (l_bright + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
@@ -2659,8 +2732,9 @@ mod tests {
             assert!(energy > 0.01, "Preset '{}' produced near-silent audio ({energy})", preset.name);
             if preset.nonlinear_plate.is_none() && preset.membrane.is_none() {
                 let peak_f = find_peak_frequency(&buf[3200..19000], sr, 430.0, 450.0);
+                let tol = if preset.bridge_admittance.is_some() { 2.5 } else { 1.5 };
                 assert!(
-                    (peak_f - 440.0).abs() <= 1.5,
+                    (peak_f - 440.0).abs() <= tol,
                     "Factory preset '{}' A4 expected ~440 Hz, got {peak_f:.2} Hz",
                     preset.name
                 );

@@ -2607,21 +2607,27 @@ fn draw_lab_physics_editor_card(
                             });
 
                         ui.label(RichText::new("Pluck").size(10.0).color(TEXT_MUTED));
-                        changed |= ui
+                        if ui
                             .add(
                                 egui::DragValue::new(&mut s.pluck_pos)
                                     .range(0.05..=0.50)
                                     .speed(0.005)
-                                    .fixed_decimals(2),
+                                    .fixed_decimals(3),
                             )
-                            .changed();
+                            .changed()
+                        {
+                            if let Some(ref mut wg) = s.waveguide {
+                                wg.pluck_pos = s.pluck_pos;
+                            }
+                            changed = true;
+                        }
 
                         ui.label(RichText::new("Tension").size(10.0).color(TEXT_MUTED));
                         changed |= ui
                             .add(
                                 egui::DragValue::new(&mut s.tension_n)
-                                    .range(10.0..=250.0)
-                                    .speed(1.0)
+                                    .range(10.0..=1200.0)
+                                    .speed(2.0)
                                     .suffix(" N")
                                     .fixed_decimals(0),
                             )
@@ -2639,7 +2645,126 @@ fn draw_lab_physics_editor_card(
                             .changed()
                         {
                             s.inharmonicity_b = (b_scaled * 1.0e-4).max(0.0);
+                            if let Some(ref mut wg) = s.waveguide {
+                                wg.inharmonicity_b = s.inharmonicity_b;
+                            }
                             changed = true;
+                        }
+
+                        if let Some(ref mut wg) = s.waveguide {
+                            ui.label(RichText::new("Bright").size(10.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut wg.material_brightness)
+                                        .range(0.15..=1.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+
+                            ui.label(RichText::new("Q").size(10.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut wg.intrinsic_q)
+                                        .range(200.0..=3000.0)
+                                        .speed(10.0)
+                                        .fixed_decimals(0),
+                                )
+                                .changed();
+
+                            ui.label(RichText::new("Bridge").size(10.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut wg.bridge_coupling)
+                                        .range(0.0..=1.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+
+                            ui.label(RichText::new("Unison").size(10.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut wg.unison_detune_cents)
+                                        .range(0.0..=15.0)
+                                        .speed(0.05)
+                                        .suffix(" c")
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+
+                            ui.label(RichText::new("Symp").size(10.0).color(TEXT_MUTED));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut wg.sympathetic_resonance)
+                                        .range(0.0..=1.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+
+                            if wg.excitation_type.eq_ignore_ascii_case("hammer") {
+                                let mut fh = wg.felt_hardness.unwrap_or(1.0);
+                                ui.label(RichText::new("Felt").size(10.0).color(ACCENT_AMBER));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut fh)
+                                            .range(0.3..=2.2)
+                                            .speed(0.02)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    wg.felt_hardness = Some(fh);
+                                    changed = true;
+                                }
+
+                                let mut hyst_ms = wg.felt_hysteresis.unwrap_or(0.0005) * 1000.0;
+                                ui.label(RichText::new("Hyst").size(10.0).color(ACCENT_AMBER));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut hyst_ms)
+                                            .range(0.0..=3.0)
+                                            .speed(0.02)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    wg.felt_hysteresis = Some(hyst_ms * 0.001);
+                                    changed = true;
+                                }
+
+                                let mut bloom = wg.soundboard_bloom_ms.unwrap_or(18.0);
+                                ui.label(RichText::new("Bloom").size(10.0).color(ACCENT_AMBER));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut bloom)
+                                            .range(2.0..=45.0)
+                                            .speed(0.5)
+                                            .suffix(" ms")
+                                            .fixed_decimals(1),
+                                    )
+                                    .changed()
+                                {
+                                    wg.soundboard_bloom_ms = Some(bloom);
+                                    changed = true;
+                                }
+
+                                let mut knock = wg.hammer_knock_gain.unwrap_or(0.009);
+                                ui.label(RichText::new("Knock").size(10.0).color(ACCENT_AMBER));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut knock)
+                                            .range(0.0..=0.05)
+                                            .speed(0.001)
+                                            .fixed_decimals(3),
+                                    )
+                                    .changed()
+                                {
+                                    wg.hammer_knock_gain = Some(knock);
+                                    changed = true;
+                                }
+                            }
                         }
 
                         if let Some(ref mut sb) = s.soundbox {
@@ -2655,6 +2780,26 @@ fn draw_lab_physics_editor_card(
                                     )
                                     .changed();
                             }
+                            ui.label(RichText::new("Plate").size(10.0).color(ACCENT_VIOLET));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut sb.top_plate_hz)
+                                        .range(60.0..=400.0)
+                                        .speed(1.0)
+                                        .suffix(" Hz")
+                                        .fixed_decimals(0),
+                                )
+                                .changed();
+                            ui.label(RichText::new("Hill").size(10.0).color(ACCENT_VIOLET));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut sb.bridge_hill_gain_db)
+                                        .range(-6.0..=8.0)
+                                        .speed(0.1)
+                                        .suffix(" dB")
+                                        .fixed_decimals(1),
+                                )
+                                .changed();
                         }
                     }
                 }

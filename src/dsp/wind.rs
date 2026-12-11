@@ -38,11 +38,11 @@ pub const AIR_DENSITY: f32 = 1.18; // kg/m³
 pub const MAX_IMPEDANCE_BINS: usize = 600;
 pub const MAX_WIND_HARMONICS: usize = 28;
 pub const NUM_WIND_HARMONICS: usize = MAX_WIND_HARMONICS;
-pub const MAX_REFLECTION_IR_TAPS: usize = 384;
+pub const MAX_REFLECTION_IR_TAPS: usize = 1024;
 const SHOCK_BUF_LEN: usize = 512;
 const SHOCK_BUF_MASK: usize = SHOCK_BUF_LEN - 1;
 const SHOCK_D0: usize = 128;
-const REFL_HIST_LEN: usize = 512;
+const REFL_HIST_LEN: usize = 2048;
 const REFL_HIST_MASK: usize = REFL_HIST_LEN - 1;
 const JET_BUF_LEN: usize = 64;
 const JET_BUF_MASK: usize = JET_BUF_LEN - 1;
@@ -963,9 +963,9 @@ pub struct WindVoice {
 
     // Causal Reflection-Function FIR cavity waveguide state (Ocarina / Helmholtz cavities)
     use_reflection_fir: bool,
-    refl_ir: [f32; MAX_REFLECTION_IR_TAPS],
+    refl_ir: Box<[f32]>,
     refl_ir_len: usize,
-    p_plus_hist: [f32; REFL_HIST_LEN],
+    p_plus_hist: Box<[f32]>,
     p_plus_hist_idx: usize,
     jet_buf: [f32; JET_BUF_LEN],
     jet_idx: usize,
@@ -1037,9 +1037,9 @@ impl WindVoice {
             shock_idx: 0,
             shock_dc: 0.0,
             use_reflection_fir: false,
-            refl_ir: [0.0; MAX_REFLECTION_IR_TAPS],
+            refl_ir: vec![0.0; MAX_REFLECTION_IR_TAPS].into_boxed_slice(),
             refl_ir_len: 0,
-            p_plus_hist: [0.0; REFL_HIST_LEN],
+            p_plus_hist: vec![0.0; REFL_HIST_LEN].into_boxed_slice(),
             p_plus_hist_idx: 0,
             jet_buf: [0.0; JET_BUF_LEN],
             jet_idx: 0,
@@ -1529,7 +1529,7 @@ impl WindVoice {
             }
 
             // 2. Phase-balanced air-jet labium exciter (`windBoreProcessor.js` lines 642-660)
-            let alpha_hp = (TAU * (inst_freq * 0.22).max(40.0) * dt).min(0.18);
+            let alpha_hp = (TAU * (inst_freq * 0.115).max(20.0) * dt).min(0.10);
             self.jet_hp += alpha_hp * (p_minus - self.jet_hp);
             let ac_bore = p_minus - self.jet_hp;
             let lab_scale = (self.labium_length_m / 0.0084).clamp(0.5, 1.8);
@@ -1541,7 +1541,7 @@ impl WindVoice {
             self.jet_idx = (self.jet_idx + 1) & JET_BUF_MASK;
 
             let u_jet =
-                (0.62 * ac_bore + 0.38 * delayed_ac) * (1.85 + 0.85 * p_mouth) + 0.065 * p_mouth * white;
+                (0.50 * ac_bore + 0.50 * delayed_ac) * (1.85 + 0.85 * p_mouth) + 0.065 * p_mouth * white;
             let jet = -p_mouth * 0.74 * (u_jet * 1.45).tanh();
             let p_in0 = (-0.78 * ac_bore + jet).clamp(-1.6, 1.6);
 

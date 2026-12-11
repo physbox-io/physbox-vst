@@ -1995,6 +1995,12 @@ impl MeshAcousticPreset {
                                 if taps.len() >= 8 {
                                     p.wind.bore_mode = crate::dsp::wind::WindBoreMode::Reflection;
                                     p.wind.reflection_ir = Some(std::sync::Arc::new(taps));
+                                    if let Some(&f0) = w.resonant_modes_hz.first() {
+                                        if f0.is_finite() && f0 > 40.0 {
+                                            p.wind.reference_pitch_hz = f0.clamp(45.0, 3500.0);
+                                            p.wind.resonant_modes_hz[0] = f0.clamp(45.0, 3500.0);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2513,6 +2519,38 @@ const FACTORY_PRESET_JSONS: &[(&str, &str)] = &[
     (
         "09_crystal_singing_bowl.meshvst",
         include_str!("../presets/09_crystal_singing_bowl.meshvst"),
+    ),
+    (
+        "10_concert_grand_piano.meshvst",
+        include_str!("../presets/10_concert_grand_piano.meshvst"),
+    ),
+    (
+        "11_concert_classical_guitar.meshvst",
+        include_str!("../presets/11_concert_classical_guitar.meshvst"),
+    ),
+    (
+        "12_ceramic_ocarina.meshvst",
+        include_str!("../presets/12_ceramic_ocarina.meshvst"),
+    ),
+    (
+        "13_vibraphone_resonators.meshvst",
+        include_str!("../presets/13_vibraphone_resonators.meshvst"),
+    ),
+    (
+        "14_steel_tuning_fork.meshvst",
+        include_str!("../presets/14_steel_tuning_fork.meshvst"),
+    ),
+    (
+        "15_b20_crash_cymbal.meshvst",
+        include_str!("../presets/15_b20_crash_cymbal.meshvst"),
+    ),
+    (
+        "16_maple_concert_snare.meshvst",
+        include_str!("../presets/16_maple_concert_snare.meshvst"),
+    ),
+    (
+        "17_copper_kettle_timpani.meshvst",
+        include_str!("../presets/17_copper_kettle_timpani.meshvst"),
     ),
 ];
 
