@@ -21,6 +21,7 @@
 pub mod acoustics_plot;
 pub mod assets;
 pub mod browser;
+pub mod fx_view;
 pub mod image_cache;
 pub mod keyboard;
 pub mod knobs;
@@ -556,11 +557,12 @@ pub trait HostBar {
     fn draw(&mut self, ui: &mut Ui, accent: Color32, neon_frame_tex: Option<TextureId>);
 }
 
-/// Top-level editor view mode: clean boutique `Play` front face or deep `Lab` physics drawer.
+/// Top-level editor view mode: boutique `Play` front face, Global Master `Fx` rack, or deep `Lab` physics drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorViewMode {
     #[default]
     Play,
+    Fx,
     Lab,
 }
 
@@ -575,6 +577,10 @@ pub struct EditorGuiState {
     keyboard: MiniKeyboardState,
     view_mode: EditorViewMode,
     show_keyboard: bool,
+    show_bank_drawer: bool,
+    bank_search: String,
+    bank_category: String,
+    selected_layer: usize,
     smoothed_peak: f32,
 }
 
@@ -591,6 +597,10 @@ impl EditorGuiState {
             keyboard: MiniKeyboardState::default(),
             view_mode: EditorViewMode::Play,
             show_keyboard: true,
+            show_bank_drawer: false,
+            bank_search: String::new(),
+            bank_category: "All".to_string(),
+            selected_layer: 0,
             smoothed_peak: 0.0,
         }
     }
@@ -764,9 +774,33 @@ impl EditorGuiState {
                 });
         }
 
+        // Toggleable Left-Side Searchable & Categorized Preset Bank Drawer
+        if self.show_bank_drawer {
+            egui::SidePanel::left("mesh_preset_bank_panel")
+                .resizable(false)
+                .exact_width(256.0)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                    left: 14,
+                    right: 4,
+                    top: 10,
+                    bottom: if self.show_keyboard { 10 } else { 14 },
+                }))
+                .show_inside(ui, |ui| {
+                    fx_view::show_preset_bank_drawer(
+                        ui,
+                        &self.shared,
+                        &mut self.bank_search,
+                        &mut self.bank_category,
+                        self.selected_layer,
+                        active_accent,
+                        neon_frame_tex,
+                    );
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: 16,
+                left: if self.show_bank_drawer { 8 } else { 16 },
                 right: 16,
                 top: 10,
                 bottom: if self.show_keyboard { 10 } else { 14 },
@@ -789,6 +823,16 @@ impl EditorGuiState {
                             glow_tex,
                             neon_frame_tex,
                             middle_h,
+                        );
+                    }
+                    EditorViewMode::Fx => {
+                        fx_view::show_fx_rack_view(
+                            ui,
+                            &self.params,
+                            &self.shared,
+                            setter,
+                            active_accent,
+                            neon_frame_tex,
                         );
                     }
                     EditorViewMode::Lab => {
@@ -868,6 +912,7 @@ impl EditorGuiState {
                                 draw_three_layer_stack_panel(
                                     ui,
                                     &self.shared,
+                                    &mut self.selected_layer,
                                     accent,
                                     neon_frame_tex,
                                     stack_w,
@@ -890,6 +935,7 @@ impl EditorGuiState {
                         &self.params,
                         &self.shared,
                         setter,
+                        &mut self.selected_layer,
                         macro_mode,
                         accent,
                         live_energy,
@@ -1184,11 +1230,44 @@ fn draw_top_header_bar(
             if ui
                 .add(
                     egui::Button::new(
+                        RichText::new("BANK")
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .strong()
+                            .color(if state.show_bank_drawer {
+                                accent.primary
+                            } else {
+                                TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(if state.show_bank_drawer {
+                        with_alpha(accent.primary, 28)
+                    } else {
+                        Color32::from_rgba_unmultiplied(24, 24, 28, 215)
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if state.show_bank_drawer {
+                            with_alpha(accent.primary, 150)
+                        } else {
+                            Color32::from_rgb(56, 56, 62)
+                        },
+                    ))
+                    .min_size(Vec2::new(48.0, 24.0)),
+                )
+                .on_hover_text("Toggle searchable categorized Preset Bank drawer")
+                .clicked()
+            {
+                state.show_bank_drawer = !state.show_bank_drawer;
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(
                         RichText::new("Load...")
                             .font(FontId::new(11.0, FontFamily::Proportional))
                             .color(TEXT_SECONDARY),
                     )
-                    .min_size(Vec2::new(58.0, 24.0)),
+                    .min_size(Vec2::new(54.0, 24.0)),
                 )
                 .on_hover_text("Load any Mesh .meshvst / .json export (or drag & drop onto window)")
                 .clicked()
@@ -1196,10 +1275,10 @@ fn draw_top_header_bar(
                 state.file_browser.open();
             }
 
-            // Right side: LAB drawer toggle | KEYS toggle | Neon Stereo VU
+            // Right side: PLAY | FX | LAB tabs | KEYS toggle | Neon Stereo VU
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 draw_stereo_vu_meter(ui, midi_snap.peak_l, midi_snap.peak_r);
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 let keys_on = state.show_keyboard;
                 let keys_btn = egui::Button::new(
@@ -1225,7 +1304,7 @@ fn draw_top_header_bar(
                         Color32::from_rgb(56, 56, 62)
                     },
                 ))
-                .min_size(Vec2::new(50.0, 24.0));
+                .min_size(Vec2::new(46.0, 24.0));
                 if ui
                     .add(keys_btn)
                     .on_hover_text("Show or hide the on-screen & QWERTY audition keyboard")
@@ -1234,43 +1313,35 @@ fn draw_top_header_bar(
                     state.show_keyboard = !state.show_keyboard;
                 }
 
-                let in_lab = state.view_mode == EditorViewMode::Lab;
-                let lab_btn = egui::Button::new(
-                    RichText::new(if in_lab { "PLAY" } else { "LAB" })
-                        .font(FontId::new(10.0, FontFamily::Monospace))
-                        .strong()
-                        .color(if in_lab {
-                            accent.secondary
-                        } else {
-                            TEXT_SECONDARY
-                        }),
-                )
-                .fill(if in_lab {
-                    with_alpha(accent.secondary, 30)
-                } else {
-                    Color32::from_rgba_unmultiplied(24, 24, 28, 215)
-                })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if in_lab {
-                        with_alpha(accent.secondary, 165)
-                    } else {
-                        Color32::from_rgb(56, 56, 62)
-                    },
-                ))
-                .min_size(Vec2::new(50.0, 24.0));
-                if ui
-                    .add(lab_btn)
-                    .on_hover_text(
-                        "Toggle between the clean Play front face and the deep Physics Lab (plots, ADSR, telemetry)",
+                for (mode, lbl, col) in [
+                    (EditorViewMode::Lab, "LAB", accent.secondary),
+                    (EditorViewMode::Fx, "FX", ACCENT_VIOLET),
+                    (EditorViewMode::Play, "PLAY", accent.primary),
+                ] {
+                    let is_sel = state.view_mode == mode;
+                    let tab_btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .strong()
+                            .color(if is_sel { col } else { TEXT_SECONDARY }),
                     )
-                    .clicked()
-                {
-                    state.view_mode = if in_lab {
-                        EditorViewMode::Play
+                    .fill(if is_sel {
+                        with_alpha(col, 32)
                     } else {
-                        EditorViewMode::Lab
-                    };
+                        Color32::from_rgba_unmultiplied(24, 24, 28, 215)
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if is_sel {
+                            with_alpha(col, 165)
+                        } else {
+                            Color32::from_rgb(56, 56, 62)
+                        },
+                    ))
+                    .min_size(Vec2::new(42.0, 24.0));
+                    if ui.add(tab_btn).clicked() {
+                        state.view_mode = mode;
+                    }
                 }
             });
         });
@@ -1289,6 +1360,7 @@ fn draw_top_header_bar(
 fn draw_three_layer_stack_panel(
     ui: &mut Ui,
     shared: &Arc<SharedPluginState>,
+    selected_layer: &mut usize,
     accent: InstrumentAccent,
     neon_frame_tex: Option<TextureId>,
     panel_w: f32,
@@ -1362,16 +1434,21 @@ fn draw_three_layer_stack_panel(
                     )
                 };
 
+            let is_selected = *selected_layer == layer_idx;
             let row_frame = egui::Frame::NONE
-                .fill(if enabled {
+                .fill(if is_selected {
+                    with_alpha(col, 24)
+                } else if enabled {
                     Color32::from_rgba_unmultiplied(18, 22, 28, 225)
                 } else {
                     Color32::from_rgba_unmultiplied(14, 16, 20, 160)
                 })
                 .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if enabled {
-                        with_alpha(col, 110)
+                    if is_selected { 1.6_f32 } else { 1.0_f32 },
+                    if is_selected {
+                        col
+                    } else if enabled {
+                        with_alpha(col, 100)
                     } else {
                         Color32::from_rgb(42, 44, 52)
                     },
@@ -1433,17 +1510,39 @@ fn draw_three_layer_stack_panel(
                                 for fp in factories {
                                     if ui.selectable_label(fp.name == name, &fp.name).clicked() {
                                         shared.load_preset_into_layer(layer_idx, fp);
+                                        *selected_layer = layer_idx;
                                     }
                                 }
                             });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(kind_tag)
+                            let has_slot = layer_idx == 0 || preset.extra_layers.get(layer_idx - 1).is_some();
+                            let edit_btn = egui::Button::new(
+                                RichText::new(if is_selected { "EDITING" } else { kind_tag })
                                     .font(FontId::new(8.5, FontFamily::Monospace))
                                     .strong()
-                                    .color(if enabled { col } else { TEXT_MUTED }),
-                            );
+                                    .color(if is_selected {
+                                        Color32::BLACK
+                                    } else if enabled {
+                                        col
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if is_selected {
+                                col
+                            } else {
+                                Color32::from_rgba_unmultiplied(24, 26, 32, 180)
+                            })
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .min_size(Vec2::new(42.0, 17.0));
+                            if ui
+                                .add_enabled(has_slot, edit_btn)
+                                .on_hover_text("Focus this layer's main controls & articulations below")
+                                .clicked()
+                            {
+                                *selected_layer = layer_idx;
+                            }
                         });
                     });
 
@@ -1585,13 +1684,14 @@ fn short_kind_tag(kind: InstrumentKind) -> &'static str {
 }
 
 /// Boutique hardware hero control deck for the clean `Play` front face:
-/// Articulation / Keyswitch pill bar + 4 big knurled aluminum knobs + compact Release & Output trims.
+/// Per-layer selector (`[L1] [L2] [L3]`) + Articulation / Keyswitch pill bar + main controls.
 #[allow(clippy::too_many_arguments)]
 fn draw_hero_play_deck(
     ui: &mut Ui,
     params: &MeshPluginParams,
     shared: &Arc<SharedPluginState>,
     setter: &ParamSetter<'_>,
+    selected_layer: &mut usize,
     macro_mode: MacroUiMode,
     accent: InstrumentAccent,
     live_energy: f32,
@@ -1599,10 +1699,46 @@ fn draw_hero_play_deck(
     glow_tex: Option<TextureId>,
     neon_frame_tex: Option<TextureId>,
 ) {
-    let labels = MacroKnobLabels::for_mode(macro_mode);
     let preset = shared.preset();
-    let active_art = shared.active_articulation();
-    let keyswitches = preset.effective_keyswitches();
+    // Clamp selected_layer to Layer 0 if the selected extra layer doesn't exist
+    if *selected_layer > 0 && preset.extra_layers.get(*selected_layer - 1).is_none() {
+        *selected_layer = 0;
+    }
+    let layer_idx = *selected_layer;
+    let layer_colors = [ACCENT_CYAN, ACCENT_AMBER, ACCENT_ROSE];
+    let layer_accent = layer_colors[layer_idx.min(2)];
+
+    let eff_macro_mode = if layer_idx == 0 {
+        macro_mode
+    } else if let Some(ex) = preset.extra_layers.get(layer_idx - 1) {
+        macro_ui_mode_for_kind(ex.instrument_kind)
+    } else {
+        macro_mode
+    };
+    let labels = MacroKnobLabels::for_mode(eff_macro_mode);
+
+    let active_art = if layer_idx == 0 {
+        shared.active_articulation()
+    } else if let Some(ex) = preset.extra_layers.get(layer_idx - 1) {
+        ex.articulation.unwrap_or_else(|| {
+            crate::preset::ArticulationMode::default_for_kind(
+                ex.instrument_kind,
+                false,
+                ex.membrane.is_some(),
+            )
+        })
+    } else {
+        shared.active_articulation()
+    };
+
+    let keyswitches = if layer_idx == 0 {
+        preset.effective_keyswitches()
+    } else if let Some(ex) = preset.extra_layers.get(layer_idx - 1) {
+        crate::preset::KeyswitchEntry::defaults_for_kind(ex.instrument_kind, ex.membrane.is_some())
+    } else {
+        preset.effective_keyswitches()
+    };
+
     let ks_oct = params.current_keyswitch_octave();
     let ks_offset = ks_oct.semitone_offset();
 
@@ -1610,19 +1746,55 @@ fn draw_hero_play_deck(
         ui.set_min_width(ui.available_width());
         ui.set_min_height(140.0);
 
-        // Articulation / Keyswitch Pill Bar
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new("ARTICULATION")
-                    .font(FontId::new(9.5, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
-            );
+        // Layer Focus Pills ([L1] [L2] [L3]) + Articulation / Keyswitch Pill Bar
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            for li in 0..3 {
+                let exists = li == 0 || preset.extra_layers.get(li - 1).is_some();
+                let is_sel = layer_idx == li;
+                let col = layer_colors[li];
+                let btn = egui::Button::new(
+                    RichText::new(format!("L{}", li + 1))
+                        .font(FontId::new(9.5, FontFamily::Monospace))
+                        .strong()
+                        .color(if is_sel {
+                            Color32::BLACK
+                        } else if exists {
+                            col
+                        } else {
+                            TEXT_MUTED
+                        }),
+                )
+                .fill(if is_sel {
+                    col
+                } else {
+                    Color32::from_rgba_unmultiplied(22, 24, 30, 215)
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if is_sel { col } else { Color32::from_rgb(52, 54, 62) },
+                ))
+                .corner_radius(egui::CornerRadius::same(5))
+                .min_size(Vec2::new(26.0, 21.0));
+                if ui
+                    .add_enabled(exists, btn)
+                    .on_hover_text(format!("Edit Layer {} main controls & articulation", li + 1))
+                    .clicked()
+                {
+                    *selected_layer = li;
+                }
+            }
+
+            ui.add_space(4.0);
             for ks in &keyswitches {
                 let is_active = active_art == ks.mode;
-                let note_prefix = if let Some(off) = ks_offset {
-                    let n = (ks.midi_note as i16 + off).clamp(0, 127) as u8;
-                    format!("[{}] ", midi_note_name(n))
+                let note_prefix = if layer_idx == 0 {
+                    if let Some(off) = ks_offset {
+                        let n = (ks.midi_note as i16 + off).clamp(0, 127) as u8;
+                        format!("[{}] ", midi_note_name(n))
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
                 };
@@ -1630,7 +1802,7 @@ fn draw_hero_play_deck(
                 let pill_col = if ks.momentary {
                     ACCENT_ROSE
                 } else {
-                    accent.primary
+                    layer_accent
                 };
                 let btn = egui::Button::new(
                     RichText::new(pill_label)
@@ -1656,10 +1828,20 @@ fn draw_hero_play_deck(
                     },
                 ))
                 .corner_radius(egui::CornerRadius::same(6))
-                .min_size(Vec2::new(48.0, 21.0));
+                .min_size(Vec2::new(46.0, 21.0));
 
                 if ui.add(btn).clicked() {
-                    shared.audition_queue.push_set_articulation(ks.mode);
+                    if layer_idx == 0 {
+                        shared.audition_queue.push_set_articulation(ks.mode);
+                    } else {
+                        let slot = layer_idx - 1;
+                        let mode = ks.mode;
+                        shared.mutate_preset(|cur| {
+                            if let Some(ex) = cur.extra_layers.get_mut(slot) {
+                                ex.articulation = Some(mode);
+                            }
+                        });
+                    }
                 }
             }
 
@@ -1691,6 +1873,137 @@ fn draw_hero_play_deck(
             });
         });
         ui.add_space(4.0);
+
+        if layer_idx > 0 {
+            if let Some(ex) = preset.extra_layers.get(layer_idx - 1) {
+                let mut drv = ex.drive;
+                let mut brt = ex.brightness;
+                let mut dmp = ex.damping;
+                let mut vib = ex.vibrato * 100.0;
+                let mut atk = ex.attack_ms;
+                let mut rel = ex.release_ms;
+                let mut dirty = false;
+
+                let avail_w = ui.available_width().max(500.0);
+                let dial_w = ((avail_w - 60.0) / 8.0).clamp(64.0, 96.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        labels.breath_drive,
+                        &mut drv,
+                        0.25..=2.00,
+                        "x",
+                        2,
+                        layer_accent,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        labels.embouchure_brightness,
+                        &mut brt,
+                        -1.00..=1.00,
+                        "",
+                        2,
+                        accent.secondary,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        labels.bell_damping,
+                        &mut dmp,
+                        0.25..=2.50,
+                        "x",
+                        2,
+                        layer_accent,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        labels.vibrato_depth,
+                        &mut vib,
+                        0.0..=100.0,
+                        "%",
+                        0,
+                        ACCENT_CYAN,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        "Attack",
+                        &mut atk,
+                        1.5..=250.0,
+                        " ms",
+                        0,
+                        accent.secondary,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+                    if fx_view::draw_layer_scalar_control(
+                        ui,
+                        labels.release_ms,
+                        &mut rel,
+                        10.0..=2000.0,
+                        " ms",
+                        0,
+                        accent.secondary,
+                        dial_w,
+                    ) {
+                        dirty = true;
+                    }
+
+                    // Global Reverb & Master Gain trims remain reachable on every layer
+                    ui.add(
+                        MacroKnob::new(
+                            &params.reverb_mix,
+                            setter,
+                            labels.reverb_mix,
+                            ACCENT_VIOLET,
+                        )
+                        .with_diameter(42.0)
+                        .with_cap_texture(knob_cap_tex)
+                        .with_glow_texture(glow_tex)
+                        .with_norm_override(params.host_norm(&params.reverb_mix)),
+                    );
+                    ui.add(
+                        MacroKnob::new(
+                            &params.master_gain,
+                            setter,
+                            labels.master_gain,
+                            ACCENT_EMERALD,
+                        )
+                        .with_diameter(42.0)
+                        .with_cap_texture(knob_cap_tex)
+                        .with_glow_texture(glow_tex)
+                        .with_norm_override(params.host_norm(&params.master_gain)),
+                    );
+                });
+
+                if dirty {
+                    let slot = layer_idx - 1;
+                    shared.mutate_preset(|cur| {
+                        if let Some(dst) = cur.extra_layers.get_mut(slot) {
+                            dst.drive = drv;
+                            dst.brightness = brt;
+                            dst.damping = dmp;
+                            dst.vibrato = (vib * 0.01).clamp(0.0, 1.0);
+                            dst.attack_ms = atk;
+                            dst.release_ms = rel;
+                        }
+                    });
+                }
+                return;
+            }
+        }
 
         let avail_w = ui.available_width();
         let hero_d = 56.0_f32;

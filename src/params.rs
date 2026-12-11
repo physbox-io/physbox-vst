@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use nih_plug::params::persist::PersistentField;
@@ -12,7 +12,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
 
-use crate::dsp::{ActiveDspPatch, DspMacroParams, DspTelemetry};
+use crate::dsp::{ActiveDspPatch, DspMacroParams, DspTelemetry, FxRackParams};
 use crate::preset::{factory_presets, ArticulationMode, LayerPreset, MeshAcousticPreset};
 
 const AUDITION_RING_CAP: usize = 64;
@@ -194,6 +194,11 @@ pub struct SharedPluginState {
     pub peak_l_bits: AtomicU32,
     pub peak_r_bits: AtomicU32,
     pub active_articulation: AtomicU8,
+    pub comp_gr_db_bits: AtomicU32,
+
+    // Global FX rack state + FX LOCK toggle (read non-blocking on audio thread!)
+    pub fx_params: RwLock<FxRackParams>,
+    pub fx_lock: AtomicBool,
 
     // Lock-free GUI / QWERTY -> DSP audition mini-keyboard queue
     pub audition_queue: AuditionQueue,
@@ -231,6 +236,9 @@ impl SharedPluginState {
             peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
             active_articulation: AtomicU8::new(default_art),
+            comp_gr_db_bits: AtomicU32::new(0.0_f32.to_bits()),
+            fx_params: RwLock::new(FxRackParams::default()),
+            fx_lock: AtomicBool::new(false),
             audition_queue: AuditionQueue::new(),
         }
     }
@@ -395,6 +403,42 @@ impl SharedPluginState {
             .store(tel.peak_r.to_bits(), Ordering::Relaxed);
         self.active_articulation
             .store(tel.active_articulation.to_u8(), Ordering::Relaxed);
+        self.comp_gr_db_bits
+            .store(tel.comp_gr_db.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn comp_gr_db(&self) -> f32 {
+        f32::from_bits(self.comp_gr_db_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn fx_snapshot_nonblocking(&self) -> FxRackParams {
+        self.fx_params
+            .try_read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn fx_params(&self) -> FxRackParams {
+        *self.fx_params.read()
+    }
+
+    #[inline]
+    pub fn mutate_fx(&self, f: impl FnOnce(&mut FxRackParams)) {
+        let mut guard = self.fx_params.write();
+        f(&mut guard);
+    }
+
+    #[inline]
+    pub fn is_fx_locked(&self) -> bool {
+        self.fx_lock.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_fx_locked(&self, locked: bool) {
+        self.fx_lock.store(locked, Ordering::Relaxed);
     }
 
     #[inline]
@@ -826,6 +870,7 @@ impl MeshPluginParams {
                 self.layer_2_vol.smoothed.next(),
                 self.layer_3_vol.smoothed.next(),
             ],
+            fx: self.preset_json.shared.fx_snapshot_nonblocking(),
         }
     }
 
@@ -849,6 +894,7 @@ impl MeshPluginParams {
                 self.current_plain(10),
                 self.current_plain(11),
             ],
+            fx: self.preset_json.shared.fx_snapshot_nonblocking(),
         }
     }
 }

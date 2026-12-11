@@ -33,6 +33,7 @@ pub mod biquad;
 pub mod bowed;
 pub mod convolver;
 pub mod coupled_drum;
+pub mod fx;
 pub mod modal;
 pub mod reverb;
 pub mod string_waveguide;
@@ -42,6 +43,7 @@ pub mod wind;
 pub use self::bowed::{BowedRegime, BowedStringPatch, MAX_BOWED_HARMONICS};
 pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
 pub use self::coupled_drum::{CoupledDrumPatch, CoupledDrumVoice};
+pub use self::fx::{DistortionMode, FxRackParams, GlobalFxRack, ShimmerInterval};
 pub use self::string_waveguide::{
     BridgeModeSpec, SharedBridgeBus, StringExcitationMode, StringWaveguidePatch,
     StringWaveguideVoice, MAX_BRIDGE_MODES,
@@ -54,7 +56,6 @@ pub const MAX_DRUM_VOICES: usize = 4;
 use self::biquad::OnePoleSmoother;
 use self::bowed::{map_drive_to_bow_force, map_macro_to_bow_beta};
 use self::modal::{ModalModeSpec, ModalPatch, ModalRegime, ModalSynthVoice, MAX_MODAL_PARTIALS};
-use self::reverb::StudioChamberReverb;
 use self::wind::{
     solve_conical_bore_tmm, BoreShape, ToneholeSpec, WindBorePatch, WindExciter, WindVoice,
     MAX_IMPEDANCE_BINS,
@@ -87,6 +88,13 @@ pub struct ActiveLayerPatch {
     pub key_high: u8,
     pub vel_low: u8,
     pub vel_high: u8,
+    pub drive: f32,
+    pub brightness: f32,
+    pub damping: f32,
+    pub vibrato: f32,
+    pub attack_sec: f32,
+    pub release_sec: f32,
+    pub articulation: ArticulationMode,
     pub kind: DspInstrumentKind,
     pub wind: WindBorePatch,
     pub bowed: BowedStringPatch,
@@ -113,6 +121,13 @@ impl ActiveLayerPatch {
             key_high: 127,
             vel_low: 0,
             vel_high: 127,
+            drive: 1.0,
+            brightness: 0.0,
+            damping: 1.0,
+            vibrato: 0.20,
+            attack_sec: 0.012,
+            release_sec: 0.14,
+            articulation: ArticulationMode::PercMallet,
             kind: DspInstrumentKind::ModalPercussion,
             wind: WindBorePatch::default_clarinet(),
             bowed: BowedStringPatch::default_cremonese_cello(),
@@ -157,6 +172,18 @@ impl ActiveLayerPatch {
             key_high: 127,
             vel_low: 0,
             vel_high: 127,
+            drive: 1.0,
+            brightness: 0.0,
+            damping: 1.0,
+            vibrato: 0.20,
+            attack_sec: 0.012,
+            release_sec: 0.14,
+            articulation: match kind {
+                DspInstrumentKind::WindBore => ArticulationMode::WindNormal,
+                DspInstrumentKind::BowedString => ArticulationMode::Bow,
+                DspInstrumentKind::PluckedString => ArticulationMode::Pluck,
+                DspInstrumentKind::ModalPercussion => ArticulationMode::PercMallet,
+            },
             kind,
             wind,
             bowed,
@@ -603,6 +630,8 @@ pub struct DspMacroParams {
     pub keyswitch_offset: Option<i16>,
     /// DAW-automatable volume multipliers for Layers 1..3.
     pub layer_vols: [f32; MAX_LAYERS],
+    /// Global master FX rack parameters (Distortion, Chorus, Compressor, Delay, Reverb+Shimmer, Widener).
+    pub fx: FxRackParams,
 }
 
 impl Default for DspMacroParams {
@@ -621,6 +650,7 @@ impl Default for DspMacroParams {
             key_noise: false,
             keyswitch_offset: Some(0),
             layer_vols: [1.0, 1.0, 1.0],
+            fx: FxRackParams::default(),
         }
     }
 }
@@ -711,6 +741,7 @@ pub struct DspTelemetry {
     pub peak_l: f32,
     pub peak_r: f32,
     pub active_articulation: ArticulationMode,
+    pub comp_gr_db: f32,
 }
 
 impl Default for DspTelemetry {
@@ -725,6 +756,7 @@ impl Default for DspTelemetry {
             peak_l: 0.0,
             peak_r: 0.0,
             active_articulation: ArticulationMode::Bow,
+            comp_gr_db: 0.0,
         }
     }
 }
@@ -761,7 +793,7 @@ pub struct DspEngine {
     drum_voice_layer: [u8; MAX_DRUM_VOICES],
 
     body_convolvers: Box<[BodyConvolver; MAX_LAYERS]>,
-    reverb: StudioChamberReverb,
+    fx_rack: GlobalFxRack,
     master_gain_smoother: OnePoleSmoother,
 
     active_articulation: ArticulationMode,
@@ -822,7 +854,7 @@ impl DspEngine {
             drum_voices,
             drum_voice_layer: [0; MAX_DRUM_VOICES],
             body_convolvers,
-            reverb: StudioChamberReverb::new(),
+            fx_rack: GlobalFxRack::new(),
             master_gain_smoother: OnePoleSmoother::new(0.90),
             active_articulation: default_art,
             choke_held: false,
@@ -871,7 +903,7 @@ impl DspEngine {
                 .unwrap_or(&disabled_ir);
             conv.set_ir(ir_ref, sr);
         }
-        self.reverb.initialize(sr);
+        self.fx_rack.initialize(sr);
         self.reset_controllers();
     }
 
@@ -914,7 +946,7 @@ impl DspEngine {
         for conv in self.body_convolvers.iter_mut() {
             conv.reset();
         }
-        self.reverb.reset();
+        self.fx_rack.reset();
         self.choke_held = false;
         self.reset_controllers();
     }
@@ -1066,7 +1098,7 @@ impl DspEngine {
         &self,
         wind: &WindBorePatch,
         velocity: f32,
-        macros: &DspMacroParams,
+        drive: f32,
     ) -> f32 {
         let base_kpa = wind.default_breath_kpa.max(1.2);
         let vel_kpa = base_kpa * (0.42 + 0.83 * velocity.clamp(0.02, 1.0).powf(0.75));
@@ -1076,7 +1108,37 @@ impl DspEngine {
         } else {
             vel_kpa * (0.18 + 0.82 * expr)
         };
-        (raw * macros.breath_drive.clamp(0.15, 2.5)).clamp(0.0, 6.5)
+        (raw * drive.clamp(0.15, 2.5)).clamp(0.0, 6.5)
+    }
+
+    #[inline]
+    fn layer_macros(
+        &self,
+        layer_idx: usize,
+        macros: &DspMacroParams,
+    ) -> (f32, f32, f32, f32, f32, f32, ArticulationMode) {
+        if layer_idx == 0 {
+            (
+                macros.breath_drive,
+                macros.embouchure_brightness,
+                macros.bell_damping_scale,
+                (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5),
+                macros.attack_sec,
+                macros.release_sec,
+                self.active_articulation,
+            )
+        } else {
+            let l = &self.patch.layers[layer_idx.min(MAX_LAYERS - 1)];
+            (
+                l.drive,
+                l.brightness,
+                l.damping,
+                (l.vibrato + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5),
+                l.attack_sec,
+                l.release_sec,
+                l.articulation,
+            )
+        }
     }
 
     #[inline]
@@ -1128,8 +1190,6 @@ impl DspEngine {
 
         let bend_semis =
             self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
-        let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
-        let art = self.active_articulation;
 
         if macros.key_noise {
             let (click_hz, click_dur, click_gain) = match self.patch.kind {
@@ -1170,6 +1230,8 @@ impl DspEngine {
                 continue;
             }
             let layer_semis = transpose as f32 + detune_c * 0.01;
+            let (l_drive, l_bright, l_damp, l_vib, l_atk, l_rel, art) =
+                self.layer_macros(layer_idx, macros);
 
             // All string layers (BowedString & PluckedString) run on the unified 2x-oversampled
             // time-domain string waveguide (Bow / SulPonticello / SulTasto / Pluck / Hammer-Mallet)!
@@ -1184,7 +1246,7 @@ impl DspEngine {
                 let mut breath_kpa = self.effective_wind_breath_kpa_for(
                     &self.patch.layers[layer_idx].wind,
                     vel,
-                    macros,
+                    l_drive,
                 );
                 if art == ArticulationMode::WindSoft {
                     breath_kpa *= 0.62;
@@ -1193,13 +1255,13 @@ impl DspEngine {
                 }
                 self.last_breath_kpa = breath_kpa;
                 let mut emb_offset =
-                    (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                    (l_bright + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
                 if art == ArticulationMode::WindMuted {
                     emb_offset = (emb_offset - 0.55).clamp(-1.0, 1.25);
                 } else if art == ArticulationMode::WindOverblow {
                     emb_offset = (emb_offset + 0.48).clamp(-1.0, 1.25);
                 }
-                let atk = macros.attack_sec.clamp(0.003, 0.5);
+                let atk = l_atk.clamp(0.003, 0.5);
                 self.wind_voice_layer[slot_idx] = layer_idx as u8;
                 self.wind_voice_art[slot_idx] = art;
                 self.wind_voices[slot_idx].trigger(
@@ -1208,8 +1270,8 @@ impl DspEngine {
                     target_hz,
                     breath_kpa,
                     emb_offset,
-                    macros.bell_damping_scale,
-                    eff_vibrato,
+                    l_damp,
+                    l_vib,
                     atk,
                     has_ir,
                     &self.patch.layers[layer_idx].wind,
@@ -1237,11 +1299,11 @@ impl DspEngine {
                 );
                 let f_bow = map_drive_to_bow_force(
                     self.patch.layers[layer_idx].bowed.default_bow_force_n,
-                    macros.breath_drive,
+                    l_drive,
                 );
                 self.last_breath_kpa = f_bow;
                 let emb_offset =
-                    (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                    (l_bright + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
                 let mut beta = map_macro_to_bow_beta(
                     self.patch.layers[layer_idx].bowed.bow_beta,
                     emb_offset,
@@ -1261,8 +1323,8 @@ impl DspEngine {
                     v_bow,
                     f_bow,
                     beta,
-                    macros.bell_damping_scale,
-                    eff_vibrato,
+                    l_damp,
+                    l_vib,
                     has_ir,
                     &self.patch.layers[layer_idx].string_wg,
                 );
@@ -1273,7 +1335,7 @@ impl DspEngine {
                     art,
                     ArticulationMode::PercHardStick | ArticulationMode::DrumRimshot
                 );
-                let mut damp_scale = macros.bell_damping_scale;
+                let mut damp_scale = l_damp;
                 if self.choke_held {
                     damp_scale *= 0.12;
                 }
@@ -1296,7 +1358,7 @@ impl DspEngine {
                     ArticulationMode::DrumCenter => 0.14,
                     ArticulationMode::DrumEdge => 0.72,
                     ArticulationMode::DrumRimshot => 0.82,
-                    _ => (0.28 + 0.35 * macros.embouchure_brightness).clamp(0.08, 0.85),
+                    _ => (0.28 + 0.35 * l_bright).clamp(0.08, 0.85),
                 };
                 let is_rimshot = art == ArticulationMode::DrumRimshot;
                 self.drum_voice_layer[slot_idx] = layer_idx as u8;
@@ -1306,18 +1368,18 @@ impl DspEngine {
                     target_hz,
                     strike_r,
                     is_rimshot,
-                    macros.bell_damping_scale,
+                    l_damp,
                     &self.patch.layers[layer_idx].coupled_drum,
                 );
             } else {
                 let slot_idx = self.select_modal_voice_slot(note, layer_idx as u8);
                 let unbent_hz = midi_note_to_hz(note, layer_semis);
                 let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
-                let expr_drive = macros.breath_drive * (0.30 + 0.70 * self.cc11_expression);
+                let expr_drive = l_drive * (0.30 + 0.70 * self.cc11_expression);
                 let mut bright_off =
-                    (macros.embouchure_brightness + 0.30 * self.cc1_mod_wheel).clamp(-1.0, 1.0);
-                let mut atk = macros.attack_sec.clamp(0.0012, 0.35);
-                let mut damp_scale = macros.bell_damping_scale;
+                    (l_bright + 0.30 * self.cc1_mod_wheel).clamp(-1.0, 1.0);
+                let mut atk = l_atk.clamp(0.0012, 0.35);
+                let mut damp_scale = l_damp;
                 match art {
                     ArticulationMode::MalletStrike => {
                         // Softer felt/wood mallet strike on string (col legno / piano hammer feel)
@@ -1345,7 +1407,7 @@ impl DspEngine {
                 if self.choke_held {
                     damp_scale *= 0.12;
                 }
-                let rel = macros.release_sec.clamp(0.012, 3.0);
+                let rel = l_rel.clamp(0.012, 3.0);
                 self.modal_voice_layer[slot_idx] = layer_idx as u8;
                 self.modal_voice_art[slot_idx] = art;
                 self.modal_voices[slot_idx].trigger(
@@ -1700,22 +1762,19 @@ impl DspEngine {
         let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
         let eff_vibrato = (macros.vibrato_depth + 0.75 * self.cc1_mod_wheel).clamp(0.0, 1.5);
         let vib_rate = macros.vibrato_rate_hz.clamp(0.5, 14.0);
-        let emb_offset =
-            (macros.embouchure_brightness + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
-        let bow_emb_offset =
-            (macros.embouchure_brightness + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
 
         let mut max_drive_metric = 0.0_f32;
         for i in 0..MAX_POLYPHONY {
             if self.wind_voices[i].active {
                 let li = (self.wind_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                let (l_drive, l_bright, l_damp, l_vib, _, _, _) = self.layer_macros(li, macros);
                 let l = &self.patch.layers[li];
                 let art = self.wind_voice_art[i];
                 let note = self.wind_voices[i].note;
                 let vel = self.wind_voices[i].velocity;
                 let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
-                let mut breath_kpa = self.effective_wind_breath_kpa_for(&l.wind, vel, macros);
+                let mut breath_kpa = self.effective_wind_breath_kpa_for(&l.wind, vel, l_drive);
                 if art == ArticulationMode::WindSoft {
                     breath_kpa *= 0.62;
                 } else if art == ArticulationMode::WindOverblow {
@@ -1724,7 +1783,7 @@ impl DspEngine {
                 if !self.wind_voices[i].releasing && breath_kpa > max_drive_metric {
                     max_drive_metric = breath_kpa;
                 }
-                let mut eff_emb = emb_offset;
+                let mut eff_emb = (l_bright + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
                 if art == ArticulationMode::WindMuted {
                     eff_emb = (eff_emb - 0.55).clamp(-1.0, 1.25);
                 } else if art == ArticulationMode::WindOverblow {
@@ -1735,14 +1794,15 @@ impl DspEngine {
                     target_hz,
                     breath_kpa,
                     eff_emb,
-                    macros.bell_damping_scale,
-                    eff_vibrato,
+                    l_damp,
+                    l_vib,
                     l.has_body_ir(),
                     &l.wind,
                 );
             }
             if self.bowed_voices[i].active {
                 let li = (self.bowed_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                let (l_drive, l_bright, l_damp, l_vib, _, _, _) = self.layer_macros(li, macros);
                 let l = &self.patch.layers[li];
                 let art = self.bowed_voice_art[i];
                 let note = self.bowed_voices[i].note;
@@ -1750,8 +1810,9 @@ impl DspEngine {
                 let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
                 let v_bow = self.effective_bow_velocity_mps_for(&l.bowed, vel);
-                let f_bow = map_drive_to_bow_force(l.bowed.default_bow_force_n, macros.breath_drive);
-                let mut beta = map_macro_to_bow_beta(l.bowed.bow_beta, bow_emb_offset);
+                let f_bow = map_drive_to_bow_force(l.bowed.default_bow_force_n, l_drive);
+                let bow_emb = (l_bright + 0.20 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                let mut beta = map_macro_to_bow_beta(l.bowed.bow_beta, bow_emb);
                 if art == ArticulationMode::SulPonticello {
                     beta = (beta * 0.45).clamp(0.032, 0.065);
                 } else if art == ArticulationMode::SulTasto {
@@ -1766,8 +1827,8 @@ impl DspEngine {
                     v_bow,
                     f_bow,
                     beta,
-                    macros.bell_damping_scale,
-                    eff_vibrato,
+                    l_damp,
+                    l_vib,
                     l.has_body_ir(),
                 );
             }
@@ -1794,7 +1855,8 @@ impl DspEngine {
             layer_has_ir[li] = l.has_body_ir();
         }
 
-        let rev_mix = macros.reverb_mix.clamp(0.0, 1.0);
+        let mut fx_params = macros.fx;
+        fx_params.reverb_mix = macros.reverb_mix.clamp(0.0, 1.0);
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
 
@@ -1875,8 +1937,8 @@ impl DspEngine {
                 sum_r += mc;
             }
 
-            // Studio chamber reverb + 1850 Hz presence EQ bus
-            let (wet_l, wet_r) = self.reverb.process_stereo(sum_l, sum_r, rev_mix);
+            // Global Master FX Rack (Distortion -> Chorus -> Compressor -> Delay -> Reverb+Shimmer -> Widener)
+            let (wet_l, wet_r) = self.fx_rack.process_stereo(sum_l, sum_r, &fx_params);
 
             let g = self.master_gain_smoother.next_sample();
             let final_l = soft_master_limit(wet_l * g);
@@ -1970,6 +2032,7 @@ impl DspEngine {
             peak_l: self.last_peak_l,
             peak_r: self.last_peak_r,
             active_articulation: self.active_articulation,
+            comp_gr_db: self.fx_rack.comp_gain_reduction_db(),
         }
     }
 }

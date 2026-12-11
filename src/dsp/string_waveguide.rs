@@ -1080,7 +1080,7 @@ impl StringWaveguideVoice {
                     .exp();
                 (rb, rn, sp, cp, rp, gp)
             } else {
-                let pitch_q_boost = (self.smooth_pitch_hz / 130.0).powf(0.75).clamp(1.0, 20.0);
+                let pitch_q_boost = (self.smooth_pitch_hz / 130.0).powf(0.82).clamp(1.0, 28.0);
                 let q_bv =
                     pitch_q_boost / (1.0 / q_string + (0.0014 + 0.0046 * self.bridge_coupling));
                 let q_np = if is_stopped {

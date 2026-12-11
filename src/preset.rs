@@ -53,6 +53,18 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_layer_vibrato() -> f32 {
+    0.20
+}
+
+fn default_layer_attack_ms() -> f32 {
+    12.0
+}
+
+fn default_layer_release_ms() -> f32 {
+    140.0
+}
+
 fn default_helmholtz_q() -> f32 {
     10.5
 }
@@ -873,6 +885,21 @@ pub struct LayerPreset {
     pub vel_low: u8,
     #[serde(default = "default_midi_high")]
     pub vel_high: u8,
+    // Independent per-layer expressive macro controls (for Layers 2 & 3)
+    #[serde(default = "default_one_f32")]
+    pub drive: f32,
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default = "default_one_f32")]
+    pub damping: f32,
+    #[serde(default = "default_layer_vibrato")]
+    pub vibrato: f32,
+    #[serde(default = "default_layer_attack_ms")]
+    pub attack_ms: f32,
+    #[serde(default = "default_layer_release_ms")]
+    pub release_ms: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub articulation: Option<ArticulationMode>,
     #[serde(alias = "instrumentKind")]
     pub instrument_kind: InstrumentKind,
     #[serde(default)]
@@ -908,6 +935,13 @@ impl LayerPreset {
             key_high: 127,
             vel_low: 0,
             vel_high: 127,
+            drive: 1.0,
+            brightness: 0.0,
+            damping: 1.0,
+            vibrato: 0.20,
+            attack_ms: 12.0,
+            release_ms: 140.0,
+            articulation: Some(preset.effective_default_articulation()),
             instrument_kind: preset.instrument_kind,
             wind: preset.wind.clone(),
             bowed: preset.bowed.clone(),
@@ -1611,6 +1645,13 @@ impl MeshAcousticPreset {
         key_high: u8,
         vel_low: u8,
         vel_high: u8,
+        drive: f32,
+        brightness: f32,
+        damping: f32,
+        vibrato: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        articulation: ArticulationMode,
         kind: InstrumentKind,
         wind: Option<&WindBorePreset>,
         bowed: Option<&BowedStringPreset>,
@@ -2001,6 +2042,13 @@ impl MeshAcousticPreset {
             key_high: key_high.min(127),
             vel_low: vel_low.min(127),
             vel_high: vel_high.min(127),
+            drive: drive.clamp(0.15, 2.5),
+            brightness: brightness.clamp(-1.0, 1.0),
+            damping: damping.clamp(0.2, 3.0),
+            vibrato: vibrato.clamp(0.0, 1.5),
+            attack_sec: (attack_ms * 0.001).clamp(0.0012, 0.5),
+            release_sec: (release_ms * 0.001).clamp(0.008, 3.5),
+            articulation,
             kind: base.kind,
             wind: base.wind,
             bowed: base.bowed,
@@ -2030,6 +2078,13 @@ impl MeshAcousticPreset {
             127,
             0,
             127,
+            1.0,
+            0.0,
+            1.0,
+            0.20,
+            12.0,
+            140.0,
+            self.effective_default_articulation(),
             self.instrument_kind,
             self.wind.as_ref(),
             self.bowed.as_ref(),
@@ -2061,6 +2116,24 @@ impl MeshAcousticPreset {
                 extra.key_high,
                 extra.vel_low,
                 extra.vel_high,
+                extra.drive,
+                extra.brightness,
+                extra.damping,
+                extra.vibrato,
+                extra.attack_ms,
+                extra.release_ms,
+                extra.articulation.unwrap_or_else(|| {
+                    let is_h = extra
+                        .string
+                        .as_ref()
+                        .and_then(|s| s.waveguide.as_ref())
+                        .is_some_and(|w| w.excitation_type == "hammer");
+                    ArticulationMode::default_for_kind(
+                        extra.instrument_kind,
+                        is_h,
+                        extra.membrane.is_some(),
+                    )
+                }),
                 extra.instrument_kind,
                 extra.wind.as_ref(),
                 extra.bowed.as_ref(),
