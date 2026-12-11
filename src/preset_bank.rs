@@ -14,8 +14,8 @@ use crate::preset::{
     AcousticMaterialPreset, ArticulationMode, BoreShape, BowedStringPreset,
     BridgeAdmittanceModePreset, BridgeAdmittancePreset, InstrumentKind, LayerPreset,
     MembranePreset, MeshAcousticPreset, ModalBodyPreset, ModalRegime, ModalVoicePreset,
-    NonlinearPlatePreset, PluckWaveguidePreset, PluckedStringPreset, SoundboxPreset,
-    StringMaterialId, WindBorePreset, WindExciter,
+    NonlinearPlatePreset, PluckWaveguidePreset, PluckedStringPreset, PresetFxDefaults,
+    PresetMacroDefaults, SoundboxPreset, StringMaterialId, WindBorePreset, WindExciter,
 };
 
 fn base_preset(
@@ -56,6 +56,8 @@ fn base_preset(
         layer1_pan: 0.0,
         layer1_transpose: 0,
         extra_layers: Vec::new(),
+        default_macros: None,
+        default_fx: None,
     }
 }
 
@@ -617,6 +619,28 @@ pub fn build_v3_showcase_presets(base_presets: &[MeshAcousticPreset]) -> Vec<Mes
             l3.brightness = 0.25;
             p.extra_layers.push(l3);
         }
+        p.default_macros = Some(PresetMacroDefaults {
+            breath_drive: 0.92,
+            embouchure_brightness: 0.12,
+            bell_damping: 1.25,
+            vibrato_depth: 0.28,
+            vibrato_rate_hz: 5.2,
+            reverb_mix: 0.38,
+            attack_ms: 28.0,
+            release_ms: 480.0,
+        });
+        p.default_fx = Some(PresetFxDefaults {
+            chorus_on: true,
+            chorus_rate_hz: 0.55,
+            chorus_depth: 0.45,
+            chorus_mix: 0.28,
+            reverb_on: true,
+            shimmer_amount: 0.62,
+            shimmer_interval: 0, // +12 st
+            widener_on: true,
+            widener_width: 1.32,
+            ..PresetFxDefaults::default()
+        });
         out.push(p);
     }
 
@@ -630,6 +654,30 @@ pub fn build_v3_showcase_presets(base_presets: &[MeshAcousticPreset]) -> Vec<Mes
             InstrumentKind::BowedString,
             &["surreal", "impossible", "glass", "sub", "cinematic", "sci-fi"],
         );
+        p.default_macros = Some(PresetMacroDefaults {
+            breath_drive: 1.15,
+            embouchure_brightness: 0.22,
+            bell_damping: 1.45,
+            vibrato_depth: 0.15,
+            vibrato_rate_hz: 3.8,
+            reverb_mix: 0.34,
+            attack_ms: 35.0,
+            release_ms: 620.0,
+        });
+        p.default_fx = Some(PresetFxDefaults {
+            dist_on: true,
+            dist_mode: 0, // Tube warmth
+            dist_drive: 0.28,
+            dist_tone: 0.72,
+            dist_mix: 0.32,
+            reverb_on: true,
+            shimmer_amount: 0.45,
+            shimmer_interval: 2, // -12 st sub-octave shimmer!
+            widener_on: true,
+            widener_width: 1.28,
+            widener_bass_mono_hz: 95.0,
+            ..PresetFxDefaults::default()
+        });
         p.default_articulation = Some(ArticulationMode::Bow);
         p.bowed = Some(BowedStringPreset {
             material: StringMaterialId::Steel,

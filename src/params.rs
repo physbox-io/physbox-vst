@@ -182,6 +182,10 @@ pub struct SharedPluginState {
     pub preset_source: RwLock<String>,
     pub last_preset_error: RwLock<Option<String>>,
     pub preset_revision: AtomicU64,
+    /// Bumped ONLY on full preset loads (`set_preset`), signaling the editor/host to reinitialize
+    /// macro knobs (`Bow Force`, `Embouchure`, `Damping`, `Vibrato`, `Attack`, `Release`, `Reverb`)
+    /// to the newly loaded preset's defaults.
+    pub macro_reset_rev: AtomicU64,
     pub host_sample_rate_bits: AtomicU32,
 
     // Lock-free DSP -> GUI telemetry atomics
@@ -226,6 +230,7 @@ impl SharedPluginState {
             preset_source: RwLock::new(source),
             last_preset_error: RwLock::new(None),
             preset_revision: AtomicU64::new(1),
+            macro_reset_rev: AtomicU64::new(1),
             host_sample_rate_bits: AtomicU32::new(default_sr.to_bits()),
             active_notes_lo: AtomicU64::new(0),
             active_notes_hi: AtomicU64::new(0),
@@ -246,6 +251,11 @@ impl SharedPluginState {
     #[inline]
     pub fn revision(&self) -> u64 {
         self.preset_revision.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn macro_reset_rev(&self) -> u64 {
+        self.macro_reset_rev.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -300,10 +310,14 @@ impl SharedPluginState {
         let next_patch = preset.to_active_dsp_patch_for_rate(sr);
         let raw_json = preset.to_pretty_json().unwrap_or_default();
         let label = source_label.unwrap_or_else(|| preset.name.clone());
+        let next_fx = preset.effective_fx_defaults();
         let arc_preset = Arc::new(preset);
 
         self.active_articulation
             .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
+        if !self.is_fx_locked() {
+            *self.fx_params.write() = next_fx;
+        }
 
         let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
         self.retire_patch(old);
@@ -312,6 +326,7 @@ impl SharedPluginState {
         *self.preset_source.write() = label;
         *self.last_preset_error.write() = None;
 
+        self.macro_reset_rev.fetch_add(1, Ordering::AcqRel);
         self.preset_revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 

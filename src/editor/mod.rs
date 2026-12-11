@@ -581,11 +581,13 @@ pub struct EditorGuiState {
     bank_search: String,
     bank_category: String,
     selected_layer: usize,
+    applied_macro_reset_rev: u64,
     smoothed_peak: f32,
 }
 
 impl EditorGuiState {
     pub fn new(params: Arc<MeshPluginParams>, shared: Arc<SharedPluginState>) -> Self {
+        let initial_reset_rev = shared.macro_reset_rev();
         Self {
             params,
             shared,
@@ -601,6 +603,7 @@ impl EditorGuiState {
             bank_search: String::new(),
             bank_category: "All".to_string(),
             selected_layer: 0,
+            applied_macro_reset_rev: initial_reset_rev,
             smoothed_peak: 0.0,
         }
     }
@@ -655,6 +658,28 @@ impl EditorGuiState {
         // 3. Synchronize cached UI preset model & PNG texture/color extraction ONLY on revision change
         let rev = self.shared.revision();
         let current_preset = self.shared.preset();
+
+        // 3b. Reinitialize Layer 1 macro knobs whenever a new preset is loaded (`macro_reset_rev` bumped)
+        let macro_rev = self.shared.macro_reset_rev();
+        if macro_rev != self.applied_macro_reset_rev {
+            self.applied_macro_reset_rev = macro_rev;
+            let dm = current_preset.effective_macro_defaults();
+            let set_f = |p: &nih_plug::prelude::FloatParam, val: f32| {
+                setter.begin_set_parameter(p);
+                setter.set_parameter(p, val);
+                setter.end_set_parameter(p);
+            };
+            set_f(&self.params.breath_drive, dm.breath_drive);
+            set_f(&self.params.embouchure_brightness, dm.embouchure_brightness);
+            set_f(&self.params.bell_damping, dm.bell_damping);
+            set_f(&self.params.vibrato_depth, dm.vibrato_depth);
+            set_f(&self.params.vibrato_rate_hz, dm.vibrato_rate_hz);
+            set_f(&self.params.attack_ms, dm.attack_ms);
+            set_f(&self.params.release_ms, dm.release_ms);
+            if !self.shared.is_fx_locked() {
+                set_f(&self.params.reverb_mix, dm.reverb_mix);
+            }
+        }
         let needs_rebuild = self
             .cached_ui
             .as_ref()
@@ -3049,6 +3074,8 @@ mod tests {
             layer1_pan: 0.0,
             layer1_transpose: 0,
             extra_layers: Vec::new(),
+            default_macros: None,
+            default_fx: None,
         };
 
         // 1. Flautando regime (very light bow force < F_min) on Steel

@@ -363,6 +363,8 @@ impl GlobalFxRack {
         self.reverb.reset();
         self.shimmer_l.reset();
         self.shimmer_r.reset();
+        // 90-degree quadrature grain phase offset between L & R for lush wide stereo shimmer
+        self.shimmer_r.phase = 0.25;
         self.shimmer_ap_l.fill(0.0);
         self.shimmer_ap_r.fill(0.0);
         self.shimmer_ap_idx_l = 0;
@@ -576,19 +578,19 @@ impl GlobalFxRack {
             0.0
         };
         if rev_mix > 1e-4 || shim_amt > 1e-4 {
-            let eff_rev_mix = rev_mix.max(shim_amt * 0.42);
-            // Inject diffused, band-limited pitch-shifted shimmer softly back into the reverb tank
-            let shim_inj = (shim_amt * 0.42).min(0.42);
-            let tank_in_l = l + (self.shimmer_fb_l * shim_inj).tanh() * 0.85;
-            let tank_in_r = r + (self.shimmer_fb_r * shim_inj).tanh() * 0.85;
+            let eff_rev_mix = rev_mix.max(shim_amt * 0.55);
+            // Inject diffused, band-limited pitch-shifted shimmer back into the reverb tank
+            let shim_inj = (shim_amt * 0.68).min(0.68);
+            let tank_in_l = l + (self.shimmer_fb_l * shim_inj * 1.35).tanh() * 0.90;
+            let tank_in_r = r + (self.shimmer_fb_r * shim_inj * 1.35).tanh() * 0.90;
 
             // 100% pure wet reverb tail (zero dry comb-filtering!)
-            let (wet_l, wet_r) = self.reverb.process_wet_only(tank_in_l, tank_in_r);
+            let (mut wet_l, mut wet_r) = self.reverb.process_wet_only(tank_in_l, tank_in_r);
 
             if shim_amt > 1e-4 {
                 let ratio = p.shimmer_interval.ratio();
-                // 320 Hz highpass on wet tail before pitch-shift prevents muddy low-end rumble
-                let alpha_hp = (TAU * 320.0 / sr).clamp(0.005, 0.25);
+                // 260 Hz highpass on wet tail before pitch-shift prevents muddy low-end rumble
+                let alpha_hp = (TAU * 260.0 / sr).clamp(0.005, 0.25);
                 self.shimmer_hp_l = flush_denormal(self.shimmer_hp_l + alpha_hp * (wet_l - self.shimmer_hp_l));
                 self.shimmer_hp_r = flush_denormal(self.shimmer_hp_r + alpha_hp * (wet_r - self.shimmer_hp_r));
                 let hp_l = wet_l - self.shimmer_hp_l;
@@ -615,23 +617,26 @@ impl GlobalFxRack {
                     self.shimmer_ap_idx_r = 0;
                 }
 
-                // 2-pole 4.6 kHz warm silk lowpass on shimmer halo
-                let alpha_lp = (TAU * 4600.0 / sr).clamp(0.05, 0.65);
+                // 2-pole 7.8 kHz warm silk lowpass on shimmer halo (preserves octave-up sparkle!)
+                let alpha_lp = (TAU * 7800.0 / sr).clamp(0.05, 0.82);
                 self.shimmer_lp1_l = flush_denormal(self.shimmer_lp1_l + alpha_lp * (diff_l - self.shimmer_lp1_l));
                 self.shimmer_lp2_l = flush_denormal(self.shimmer_lp2_l + alpha_lp * (self.shimmer_lp1_l - self.shimmer_lp2_l));
                 self.shimmer_lp1_r = flush_denormal(self.shimmer_lp1_r + alpha_lp * (diff_r - self.shimmer_lp1_r));
                 self.shimmer_lp2_r = flush_denormal(self.shimmer_lp2_r + alpha_lp * (self.shimmer_lp1_r - self.shimmer_lp2_r));
 
-                // Cross-feed stereo shimmer feedback
-                self.shimmer_fb_l = self.shimmer_lp2_r.clamp(-1.0, 1.0);
-                self.shimmer_fb_r = self.shimmer_lp2_l.clamp(-1.0, 1.0);
+                // Cross-feed stereo shimmer feedback AND blend diffused shimmer halo directly into wet output!
+                self.shimmer_fb_l = self.shimmer_lp2_r.clamp(-1.2, 1.2);
+                self.shimmer_fb_r = self.shimmer_lp2_l.clamp(-1.2, 1.2);
+                let halo_g = shim_amt * 1.15;
+                wet_l += self.shimmer_lp2_l * halo_g;
+                wet_r += self.shimmer_lp2_r * halo_g;
             } else {
                 self.shimmer_fb_l *= 0.992;
                 self.shimmer_fb_r *= 0.992;
             }
 
             let dry_g = (1.0 - 0.42 * eff_rev_mix).clamp(0.0, 1.0);
-            let wet_g = eff_rev_mix * 1.15;
+            let wet_g = eff_rev_mix * 1.22;
             l = l * dry_g + wet_l * wet_g;
             r = r * dry_g + wet_r * wet_g;
         }

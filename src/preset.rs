@@ -1488,6 +1488,193 @@ pub struct MeshAcousticPreset {
     /// Optional extra stacked layers (Layer 2 & Layer 3; Layer 1 is the root preset).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_layers: Vec<LayerPreset>,
+    /// Optional preset-specific Layer 1 macro defaults (reinitialized when loading this preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_macros: Option<PresetMacroDefaults>,
+    /// Optional preset-specific Global FX defaults (reinitialized on load unless FX LOCK is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fx: Option<PresetFxDefaults>,
+}
+
+/// Per-preset expressive macro defaults reinitialized when loading a preset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PresetMacroDefaults {
+    #[serde(default = "default_one_f32")]
+    pub breath_drive: f32,
+    #[serde(default)]
+    pub embouchure_brightness: f32,
+    #[serde(default = "default_one_f32")]
+    pub bell_damping: f32,
+    #[serde(default = "default_layer_vibrato")]
+    pub vibrato_depth: f32,
+    #[serde(default = "default_vib_rate")]
+    pub vibrato_rate_hz: f32,
+    #[serde(default = "default_rev_mix")]
+    pub reverb_mix: f32,
+    #[serde(default = "default_layer_attack_ms")]
+    pub attack_ms: f32,
+    #[serde(default = "default_layer_release_ms")]
+    pub release_ms: f32,
+}
+
+fn default_vib_rate() -> f32 {
+    5.5
+}
+
+fn default_rev_mix() -> f32 {
+    0.13
+}
+
+impl Default for PresetMacroDefaults {
+    fn default() -> Self {
+        Self {
+            breath_drive: 1.0,
+            embouchure_brightness: 0.0,
+            bell_damping: 1.0,
+            vibrato_depth: 0.20,
+            vibrato_rate_hz: 5.5,
+            reverb_mix: 0.13,
+            attack_ms: 12.0,
+            release_ms: 140.0,
+        }
+    }
+}
+
+/// Serializable Global Master FX defaults stored inside a `.meshvst` preset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PresetFxDefaults {
+    #[serde(default)]
+    pub dist_on: bool,
+    #[serde(default)]
+    pub dist_mode: u8,
+    #[serde(default = "default_dist_drive")]
+    pub dist_drive: f32,
+    #[serde(default = "default_dist_tone")]
+    pub dist_tone: f32,
+    #[serde(default = "default_half_f32")]
+    pub dist_mix: f32,
+    #[serde(default)]
+    pub chorus_on: bool,
+    #[serde(default = "default_chorus_rate")]
+    pub chorus_rate_hz: f32,
+    #[serde(default = "default_half_f32")]
+    pub chorus_depth: f32,
+    #[serde(default = "default_chorus_mix")]
+    pub chorus_mix: f32,
+    #[serde(default)]
+    pub comp_on: bool,
+    #[serde(default = "default_comp_thresh")]
+    pub comp_thresh_db: f32,
+    #[serde(default = "default_comp_ratio")]
+    pub comp_ratio: f32,
+    #[serde(default = "default_comp_makeup")]
+    pub comp_makeup_db: f32,
+    #[serde(default)]
+    pub delay_on: bool,
+    #[serde(default = "default_delay_ms")]
+    pub delay_time_ms: f32,
+    #[serde(default = "default_delay_fb")]
+    pub delay_feedback: f32,
+    #[serde(default = "default_half_f32")]
+    pub delay_damping: f32,
+    #[serde(default = "default_true")]
+    pub delay_ping_pong: bool,
+    #[serde(default = "default_delay_mix")]
+    pub delay_mix: f32,
+    #[serde(default = "default_true")]
+    pub reverb_on: bool,
+    #[serde(default)]
+    pub shimmer_amount: f32,
+    #[serde(default)]
+    pub shimmer_interval: u8,
+    #[serde(default)]
+    pub widener_on: bool,
+    #[serde(default = "default_widener_width")]
+    pub widener_width: f32,
+    #[serde(default = "default_bass_mono_hz")]
+    pub widener_bass_mono_hz: f32,
+}
+
+fn default_dist_drive() -> f32 { 0.35 }
+fn default_dist_tone() -> f32 { 0.65 }
+fn default_half_f32() -> f32 { 0.50 }
+fn default_chorus_rate() -> f32 { 0.85 }
+fn default_chorus_mix() -> f32 { 0.32 }
+fn default_comp_thresh() -> f32 { -14.0 }
+fn default_comp_ratio() -> f32 { 3.0 }
+fn default_comp_makeup() -> f32 { 2.0 }
+fn default_delay_ms() -> f32 { 340.0 }
+fn default_delay_fb() -> f32 { 0.38 }
+fn default_delay_mix() -> f32 { 0.24 }
+fn default_widener_width() -> f32 { 1.20 }
+fn default_bass_mono_hz() -> f32 { 110.0 }
+
+impl Default for PresetFxDefaults {
+    fn default() -> Self {
+        let f = crate::dsp::FxRackParams::default();
+        Self {
+            dist_on: f.dist_on,
+            dist_mode: f.dist_mode as u8,
+            dist_drive: f.dist_drive,
+            dist_tone: f.dist_tone,
+            dist_mix: f.dist_mix,
+            chorus_on: f.chorus_on,
+            chorus_rate_hz: f.chorus_rate_hz,
+            chorus_depth: f.chorus_depth,
+            chorus_mix: f.chorus_mix,
+            comp_on: f.comp_on,
+            comp_thresh_db: f.comp_thresh_db,
+            comp_ratio: f.comp_ratio,
+            comp_makeup_db: f.comp_makeup_db,
+            delay_on: f.delay_on,
+            delay_time_ms: f.delay_time_ms,
+            delay_feedback: f.delay_feedback,
+            delay_damping: f.delay_damping,
+            delay_ping_pong: f.delay_ping_pong,
+            delay_mix: f.delay_mix,
+            reverb_on: f.reverb_on,
+            shimmer_amount: f.shimmer_amount,
+            shimmer_interval: f.shimmer_interval as u8,
+            widener_on: f.widener_on,
+            widener_width: f.widener_width,
+            widener_bass_mono_hz: f.widener_bass_mono_hz,
+        }
+    }
+}
+
+impl PresetFxDefaults {
+    pub fn to_dsp(&self, reverb_mix: f32) -> crate::dsp::FxRackParams {
+        crate::dsp::FxRackParams {
+            dist_on: self.dist_on,
+            dist_mode: crate::dsp::DistortionMode::from_u8(self.dist_mode),
+            dist_drive: self.dist_drive,
+            dist_tone: self.dist_tone,
+            dist_mix: self.dist_mix,
+            chorus_on: self.chorus_on,
+            chorus_rate_hz: self.chorus_rate_hz,
+            chorus_depth: self.chorus_depth,
+            chorus_mix: self.chorus_mix,
+            comp_on: self.comp_on,
+            comp_thresh_db: self.comp_thresh_db,
+            comp_ratio: self.comp_ratio,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: self.comp_makeup_db,
+            delay_on: self.delay_on,
+            delay_time_ms: self.delay_time_ms,
+            delay_feedback: self.delay_feedback,
+            delay_damping: self.delay_damping,
+            delay_ping_pong: self.delay_ping_pong,
+            delay_mix: self.delay_mix,
+            reverb_on: self.reverb_on,
+            reverb_mix,
+            shimmer_amount: self.shimmer_amount,
+            shimmer_interval: crate::dsp::ShimmerInterval::from_u8(self.shimmer_interval),
+            widener_on: self.widener_on,
+            widener_width: self.widener_width,
+            widener_bass_mono_hz: self.widener_bass_mono_hz,
+        }
+    }
 }
 
 impl Default for MeshAcousticPreset {
@@ -1500,6 +1687,23 @@ impl Default for MeshAcousticPreset {
 }
 
 impl MeshAcousticPreset {
+    /// Returns effective Layer 1 macro defaults for this preset (explicit or clean neutral defaults).
+    pub fn effective_macro_defaults(&self) -> PresetMacroDefaults {
+        self.default_macros.unwrap_or_default()
+    }
+
+    /// Returns effective Global FX rack defaults for this preset.
+    pub fn effective_fx_defaults(&self) -> crate::dsp::FxRackParams {
+        let rev = self.effective_macro_defaults().reverb_mix;
+        self.default_fx
+            .map(|f| f.to_dsp(rev))
+            .unwrap_or_else(|| {
+                let mut f = crate::dsp::FxRackParams::default();
+                f.reverb_mix = rev;
+                f
+            })
+    }
+
     /// Parses and validates a `.meshvst` / `.json` preset string.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
         let preset: Self =
