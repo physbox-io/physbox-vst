@@ -1936,6 +1936,7 @@ impl MeshAcousticPreset {
         rim_singing: Option<&RimSingingPreset>,
         bridge_admittance: Option<&BridgeAdmittancePreset>,
         body_ir: Option<&BodyIrPayload>,
+        string_bank: &[StringBankEntry],
         sr: f32,
     ) -> crate::dsp::ActiveLayerPatch {
         let mut base = match kind {
@@ -2230,6 +2231,7 @@ impl MeshAcousticPreset {
                 string_wg.action_height_mm = wg.action_height_mm.clamp(0.2, 25.0);
                 string_wg.pick_width_frac = wg.pick_width_frac.clamp(0.002, 0.12);
                 string_wg.pitch_droop_scale = wg.pitch_droop_scale.clamp(0.0, 4.0);
+                string_wg.radiation_gain = wg.radiation_gain.clamp(0.45, 1.4);
                 string_wg.unison_detune_ratio =
                     (2.0_f32.powf(wg.unison_detune_cents.clamp(0.0, 15.0) / 1200.0) - 1.0)
                         .clamp(0.0, 0.012);
@@ -2246,6 +2248,43 @@ impl MeshAcousticPreset {
                 if let Some(kg) = wg.hammer_knock_gain {
                     string_wg.hammer_knock_gain = kg.clamp(0.0, 0.05);
                 }
+            }
+        }
+
+        if !string_bank.is_empty() {
+            // Deduplicate unison strings per MIDI note into sorted physical courses
+            // so 88-key playback interpolates & extrapolates real per-note B and Z0!
+            let mut by_midi: std::collections::BTreeMap<u8, (f64, f64, f64, f64, usize)> =
+                std::collections::BTreeMap::new();
+            for entry in string_bank {
+                if !entry.fundamental_hz.is_finite() || entry.fundamental_hz < 16.0 {
+                    continue;
+                }
+                let e = by_midi.entry(entry.midi_note).or_insert((0.0, 0.0, 0.0, 0.0, 0));
+                e.0 += entry.fundamental_hz as f64;
+                e.1 += entry.length_m.max(0.05) as f64;
+                e.2 += entry.inharmonicity_b.max(0.0) as f64;
+                e.3 += entry.wave_impedance_z0.max(0.02) as f64;
+                e.4 += 1;
+            }
+            let mut courses: Vec<crate::dsp::StringCourseSpec> = by_midi
+                .into_values()
+                .filter(|v| v.4 > 0)
+                .map(|(f, l, b, z, cnt)| {
+                    let inv = 1.0 / cnt as f64;
+                    crate::dsp::StringCourseSpec {
+                        fundamental_hz: (f * inv) as f32,
+                        length_m: (l * inv) as f32,
+                        inharmonicity_b: (b * inv) as f32,
+                        wave_impedance_z0: (z * inv) as f32,
+                    }
+                })
+                .collect();
+            courses.sort_by(|a, b| a.fundamental_hz.total_cmp(&b.fundamental_hz));
+            let count = courses.len().min(crate::dsp::MAX_STRING_COURSES);
+            string_wg.course_count = count;
+            for (i, c) in courses.into_iter().take(count).enumerate() {
+                string_wg.courses[i] = c;
             }
         }
 
@@ -2407,6 +2446,7 @@ impl MeshAcousticPreset {
             self.rim_singing.as_ref(),
             self.bridge_admittance.as_ref(),
             self.effective_body_ir(),
+            &self.string_bank,
             sr,
         );
 
@@ -2457,6 +2497,7 @@ impl MeshAcousticPreset {
                 extra.rim_singing.as_ref(),
                 extra.bridge_admittance.as_ref(),
                 extra.body_ir.as_ref(),
+                &[],
                 sr,
             );
         }

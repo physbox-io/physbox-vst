@@ -195,6 +195,12 @@ impl StudioChamberReverb {
         delayed + g * v
     }
 
+    /// Applies Mesh's shared `+2.4 dB @ 1850 Hz (Q = 0.85)` master presence shelf inline.
+    #[inline]
+    pub fn process_presence(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        (self.presence_l.process(in_l), self.presence_r.process(in_r))
+    }
+
     /// Processes a stereo frame through the 1850 Hz presence filter and studio chamber reverb.
     /// `reverb_mix` in `[0.0, 1.0]` (`0.13` matches Mesh's default wet mix).
     #[inline]

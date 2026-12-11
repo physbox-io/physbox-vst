@@ -75,11 +75,22 @@ pub enum StringExcitationMode {
     Hammer,
 }
 
+pub const MAX_STRING_COURSES: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub struct BridgeModeSpec {
     pub freq_hz: f32,
     pub q: f32,
     pub admittance_gain: f32,
+}
+
+/// Per-course physical string properties exported from Mesh's `string_bank` (zero heap allocs!).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StringCourseSpec {
+    pub fundamental_hz: f32,
+    pub length_m: f32,
+    pub inharmonicity_b: f32,
+    pub wave_impedance_z0: f32,
 }
 
 /// Real-time-safe unified string waveguide patch (zero `Vec`s!).
@@ -113,6 +124,9 @@ pub struct StringWaveguidePatch {
     // 2-way modal bridge admittance table
     pub bridge_mode_count: usize,
     pub bridge_modes: [BridgeModeSpec; MAX_BRIDGE_MODES],
+    // Multi-string bank courses sorted ascending by fundamental_hz (for 88-key physical scaling)
+    pub course_count: usize,
+    pub courses: [StringCourseSpec; MAX_STRING_COURSES],
     pub radiation_gain: f32,
 }
 
@@ -160,6 +174,8 @@ impl StringWaveguidePatch {
             hammer_knock_gain: 0.012,
             bridge_mode_count: 5,
             bridge_modes: modes,
+            course_count: 0,
+            courses: [StringCourseSpec::default(); MAX_STRING_COURSES],
             radiation_gain: 1.22,
         }
     }
@@ -199,8 +215,87 @@ impl StringWaveguidePatch {
             hammer_knock_gain: 0.007,
             bridge_mode_count: 4,
             bridge_modes: modes,
+            course_count: 0,
+            courses: [StringCourseSpec::default(); MAX_STRING_COURSES],
             radiation_gain: 1.15,
         }
+    }
+
+    /// Resolves `(inharmonicity_b, wave_impedance_z0)` for any played `pitch_hz` across all 88 keys:
+    /// - Within the exported `string_bank` course range: log-frequency interpolates between bracketing courses.
+    /// - Above/below the exported range: extrapolates via Fletcher stiff-string scaling (`B ~ (f/f_ref)^1.85`
+    ///   in the treble; copper-wound bass rise below `f_lo`).
+    pub fn resolve_course_for_pitch(&self, pitch_hz: f64, is_hammer: bool) -> (f64, f64) {
+        let f = pitch_hz.clamp(24.0, 4200.0);
+        let base_b = clamp_finite(self.inharmonicity_b as f64, 0.0, 0.02, 0.00015);
+        let base_z0 = clamp_finite(self.wave_impedance_z0 as f64, 0.04, 2.5, 0.285);
+
+        if self.course_count > 0 {
+            let n = self.course_count.min(MAX_STRING_COURSES);
+            let lo = self.courses[0];
+            let hi = self.courses[n - 1];
+            let f_lo = (lo.fundamental_hz as f64).max(24.0);
+            let f_hi = (hi.fundamental_hz as f64).max(f_lo);
+
+            if f <= f_lo {
+                let b0 = clamp_finite(lo.inharmonicity_b as f64, 0.0, 0.02, base_b);
+                let z0 = clamp_finite(lo.wave_impedance_z0 as f64, 0.04, 2.5, base_z0);
+                if is_hammer && f < f_lo {
+                    let ratio = (f_lo / f).clamp(1.0, 6.0);
+                    let b_ext = (b0 * (1.0 + 0.55 * (ratio - 1.0))).clamp(0.0, 0.015);
+                    let z_ext = (z0 * ratio.powf(0.28)).clamp(0.04, 2.5);
+                    return (b_ext, z_ext);
+                }
+                return (b0, z0);
+            }
+            if f >= f_hi {
+                let b1 = clamp_finite(hi.inharmonicity_b as f64, 0.0, 0.02, base_b);
+                let z1 = clamp_finite(hi.wave_impedance_z0 as f64, 0.04, 2.5, base_z0);
+                if is_hammer && f > f_hi {
+                    let ratio = (f / f_hi).clamp(1.0, 12.0);
+                    // Fletcher stiff-string treble scaling: B ~ (f / f_hi)^1.85
+                    let b_ext = (b1 * ratio.powf(1.85)).clamp(0.0, 0.015);
+                    let z_ext = (z1 * ratio.powf(-0.12)).clamp(0.04, 2.5);
+                    return (b_ext, z_ext);
+                }
+                return (b1, z1);
+            }
+            // Bracketing interpolation in log-frequency space
+            for i in 0..(n - 1) {
+                let c0 = self.courses[i];
+                let c1 = self.courses[i + 1];
+                let f0 = (c0.fundamental_hz as f64).max(24.0);
+                let f1 = (c1.fundamental_hz as f64).max(f0 + 1e-3);
+                if f >= f0 && f <= f1 {
+                    let t = ((f / f0).ln() / (f1 / f0).ln()).clamp(0.0, 1.0);
+                    let b0 = clamp_finite(c0.inharmonicity_b as f64, 1e-7, 0.02, base_b.max(1e-7));
+                    let b1 = clamp_finite(c1.inharmonicity_b as f64, 1e-7, 0.02, base_b.max(1e-7));
+                    let z0 = clamp_finite(c0.wave_impedance_z0 as f64, 0.04, 2.5, base_z0);
+                    let z1 = clamp_finite(c1.wave_impedance_z0 as f64, 0.04, 2.5, base_z0);
+                    let b_interp = (b0.ln() * (1.0 - t) + b1.ln() * t).exp().clamp(0.0, 0.015);
+                    let z_interp = (z0.ln() * (1.0 - t) + z1.ln() * t).exp().clamp(0.04, 2.5);
+                    return (b_interp, z_interp);
+                }
+            }
+        }
+
+        if is_hammer {
+            let f_ref = clamp_finite(self.open_fundamental_hz as f64, 24.0, 2000.0, 261.63);
+            if f > f_ref {
+                let ratio = (f / f_ref).clamp(1.0, 12.0);
+                return (
+                    (base_b * ratio.powf(1.85)).clamp(0.0, 0.015),
+                    (base_z0 * ratio.powf(-0.12)).clamp(0.04, 2.5),
+                );
+            } else if f < f_ref {
+                let ratio = (f_ref / f).clamp(1.0, 6.0);
+                return (
+                    (base_b * (1.0 + 0.55 * (ratio - 1.0))).clamp(0.0, 0.015),
+                    (base_z0 * ratio.powf(0.28)).clamp(0.04, 2.5),
+                );
+            }
+        }
+        (base_b, base_z0)
     }
 }
 
@@ -443,6 +538,19 @@ pub struct StringWaveguideVoice {
 
     // Per-voice previous sample contribution to shared sympathetic bridge bus
     prev_bridge_vel: [f64; 2],
+
+    // Per-voice radiation gain & output lowpass (matching modalAudio.ts:1836 & modalAudioWorklet.ts:2352-2534)
+    radiation_gain: f64,
+    pluck_lp_enabled: bool,
+    pluck_lp_b0: f64,
+    pluck_lp_b1: f64,
+    pluck_lp_b2: f64,
+    pluck_lp_a1: f64,
+    pluck_lp_a2: f64,
+    pluck_lp_x1: f64,
+    pluck_lp_x2: f64,
+    pluck_lp_y1: f64,
+    pluck_lp_y2: f64,
 }
 
 impl StringWaveguideVoice {
@@ -560,6 +668,17 @@ impl StringWaveguideVoice {
             bm_y1: [0.0; MAX_BRIDGE_MODES],
             bm_y2: [0.0; MAX_BRIDGE_MODES],
             prev_bridge_vel: [0.0; 2],
+            radiation_gain: 1.0,
+            pluck_lp_enabled: false,
+            pluck_lp_b0: 1.0,
+            pluck_lp_b1: 0.0,
+            pluck_lp_b2: 0.0,
+            pluck_lp_a1: 0.0,
+            pluck_lp_a2: 0.0,
+            pluck_lp_x1: 0.0,
+            pluck_lp_x2: 0.0,
+            pluck_lp_y1: 0.0,
+            pluck_lp_y2: 0.0,
         };
         v.set_sample_rate(sample_rate);
         v
@@ -613,6 +732,10 @@ impl StringWaveguideVoice {
         self.ds_lp2 = 0.0;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
+        self.pluck_lp_x1 = 0.0;
+        self.pluck_lp_x2 = 0.0;
+        self.pluck_lp_y1 = 0.0;
+        self.pluck_lp_y2 = 0.0;
         self.energy_env = 0.0;
         self.active_sec = 0.0;
         self.pluck_energy = 0.0;
@@ -721,7 +844,13 @@ impl StringWaveguideVoice {
         let pitch = clamp_finite(target_hz as f64, 24.0, 4200.0, 220.0);
         let vel = clamp_finite(velocity as f64, 0.01, 1.0, 0.75);
         let open_f0 = clamp_finite(patch.open_fundamental_hz as f64, 24.0, 2000.0, 98.0);
-        let stop_frac = (open_f0 / pitch).clamp(0.25, 1.0);
+        // Piano/hammered strings are each open strings terminated by a rigid metal agraffe/capo bar
+        // (never finger-stopped on a fingerboard like a cello/violin!).
+        let stop_frac = if mode == StringExcitationMode::Hammer {
+            1.0
+        } else {
+            (open_f0 / pitch).clamp(0.25, 1.0)
+        };
 
         let is_same_note_hammer_restrike = mode == StringExcitationMode::Hammer
             && self.active
@@ -759,8 +888,10 @@ impl StringWaveguideVoice {
 
         self.target_pitch_hz = pitch;
         self.smooth_pitch_hz = pitch;
-        self.wave_impedance_z0 = clamp_finite(patch.wave_impedance_z0 as f64, 0.04, 2.5, 0.285);
-        self.inharmonicity_b = clamp_finite(patch.inharmonicity_b as f64, 0.0, 0.02, 0.00015);
+        let (resolved_b, resolved_z0) =
+            patch.resolve_course_for_pitch(pitch, mode == StringExcitationMode::Hammer);
+        self.wave_impedance_z0 = resolved_z0;
+        self.inharmonicity_b = resolved_b;
         self.intrinsic_q = clamp_finite(patch.intrinsic_q as f64, 80.0, 4000.0, 1450.0);
         self.material_brightness = clamp_finite(patch.material_brightness as f64, 0.10, 1.0, 0.65);
         self.bridge_coupling = clamp_finite(patch.bridge_coupling as f64, 0.0, 1.0, 0.85);
@@ -771,6 +902,32 @@ impl StringWaveguideVoice {
         self.action_height_mm = clamp_finite(patch.action_height_mm as f64, 0.2, 25.0, 5.0);
         self.pluck_detune_ratio = clamp_finite(patch.unison_detune_ratio as f64, 0.0, 0.012, 0.0014);
         self.sympathetic_resonance = clamp_finite(patch.sympathetic_resonance as f64, 0.0, 1.0, 0.18);
+        self.radiation_gain = clamp_finite(patch.radiation_gain as f64, 0.45, 1.4, 1.0);
+        if mode == StringExcitationMode::Hammer {
+            // Natural concert-grand keyboard stereo spread (bass left -> treble right, matching Mesh's 1.3 m harp)
+            let pan = ((note as f32 - 60.0) / 42.0).clamp(-0.62, 0.62);
+            let pan_rad = (pan * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
+            self.pan_l = pan_rad.cos();
+            self.pan_r = pan_rad.sin();
+        }
+        // Per-voice 2nd-order output lowpass matching modalAudioWorklet.ts:2352-2355, 2532-2534
+        self.pluck_lp_enabled = mode != StringExcitationMode::Bow;
+        if self.pluck_lp_enabled {
+            let lp_hz = if mode == StringExcitationMode::Hammer {
+                (5500.0 + self.material_brightness * 6500.0).clamp(300.0, (self.sample_rate * 0.44).min(18_000.0))
+            } else {
+                (4200.0 + self.material_brightness * 9500.0).clamp(300.0, (self.sample_rate * 0.44).min(18_000.0))
+            };
+            let w0 = TAU * lp_hz / self.sample_rate;
+            let (sw, cw) = w0.sin_cos();
+            let alpha = sw / (2.0 * 0.52);
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            self.pluck_lp_b0 = (0.5 * (1.0 - cw)) * inv_a0;
+            self.pluck_lp_b1 = (1.0 - cw) * inv_a0;
+            self.pluck_lp_b2 = self.pluck_lp_b0;
+            self.pluck_lp_a1 = (-2.0 * cw) * inv_a0;
+            self.pluck_lp_a2 = (1.0 - alpha) * inv_a0;
+        }
         self.load_bridge_modes(patch);
 
         match mode {
@@ -812,11 +969,12 @@ impl StringWaveguideVoice {
 
                 let droop_scale = clamp_finite(patch.pitch_droop_scale as f64, 0.0, 4.0, 0.85);
                 let init_droop = if is_hammer {
-                    (0.008 * vel * vel * droop_scale).min(0.04)
+                    // High-tension (~700-1000 N) steel piano strings have tiny Kirchhoff tension pitch droop (~2-3 cents)
+                    (0.0015 * vel * vel * droop_scale).min(0.015)
                 } else {
                     (0.024 * vel * vel * droop_scale).min(0.14)
                 };
-                let e0 = (vel * vel * (1.0 - b) * (1.0 - b)).max(1e-6);
+                let e0 = (vel * vel * b * (1.0 - b)).max(1e-6);
                 let target_sq = (1.0 + init_droop) * (1.0 + init_droop) - 1.0;
                 self.pluck_droop_coeff = target_sq / e0;
                 self.pluck_energy = e0;
@@ -824,9 +982,17 @@ impl StringWaveguideVoice {
                 // Initialize exact fractional delay lengths
                 let os_rate = self.os_rate;
                 let bright_scale = 0.55 + 0.55 * self.material_brightness;
-                let f_b = (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2200.0));
+                let f_b = if is_hammer {
+                    (os_rate * 0.44).min((pitch * 68.0 * bright_scale).max(16_000.0))
+                } else {
+                    (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2200.0))
+                };
                 let g_b = (-TAU * f_b / os_rate).exp();
-                let f_n = (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2000.0));
+                let f_n = if is_hammer {
+                    (os_rate * 0.45).min((pitch * 80.0 * bright_scale).max(20_000.0))
+                } else {
+                    (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2000.0))
+                };
                 let g_n = (-TAU * f_n / os_rate).exp();
                 let disp_stages = if is_hammer { 4 } else { 1 };
                 let disp_c = if is_hammer {
@@ -1355,7 +1521,7 @@ impl StringWaveguideVoice {
                 if self.pluck_energy < 1e-24 {
                     self.pluck_energy = 0.0;
                 }
-                if self.action_height_mm < 15.0 && !self.hammer_active {
+                if !is_hammer && self.action_height_mm < 15.0 {
                     self.fret_disp = self.fret_leak * self.fret_disp + vh * fret_disp_scale;
                     if self.fret_disp.abs() < 1e-24 {
                         self.fret_disp = 0.0;
@@ -1494,7 +1660,20 @@ impl StringWaveguideVoice {
         }
 
         self.last_out = s_out;
-        let mono = (s_out * 0.85) as f32 * self.unison_gain_scale;
+        if self.pluck_lp_enabled {
+            let y = self.pluck_lp_b0 * s_out
+                + self.pluck_lp_b1 * self.pluck_lp_x1
+                + self.pluck_lp_b2 * self.pluck_lp_x2
+                - self.pluck_lp_a1 * self.pluck_lp_y1
+                - self.pluck_lp_a2 * self.pluck_lp_y2;
+            self.pluck_lp_x2 = self.pluck_lp_x1;
+            self.pluck_lp_x1 = s_out;
+            self.pluck_lp_y2 = self.pluck_lp_y1;
+            self.pluck_lp_y1 = if y.abs() < 1e-24 { 0.0 } else { y };
+            s_out = self.pluck_lp_y1;
+        }
+        let voice_headroom = if is_hammer { 0.56_f64 } else { 0.85_f64 };
+        let mono = (s_out * voice_headroom * self.radiation_gain) as f32 * self.unison_gain_scale;
         if self.has_body_ir {
             // Exact `modalAudioWorklet.ts` lines 2518-2519 dry/wet soundboard radiation balance!
             let (dry_g, send_g) = match self.mode {

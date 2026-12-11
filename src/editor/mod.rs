@@ -2622,8 +2622,9 @@ fn draw_lab_physics_editor_card(
                             changed = true;
                         }
 
+                        let prev_tension = s.tension_n;
                         ui.label(RichText::new("Tension").size(10.0).color(TEXT_MUTED));
-                        changed |= ui
+                        if ui
                             .add(
                                 egui::DragValue::new(&mut s.tension_n)
                                     .range(10.0..=1200.0)
@@ -2631,8 +2632,23 @@ fn draw_lab_physics_editor_card(
                                     .suffix(" N")
                                     .fixed_decimals(0),
                             )
-                            .changed();
+                            .changed()
+                        {
+                            if prev_tension > 1.0 && s.tension_n > 1.0 {
+                                let t_ratio = s.tension_n / prev_tension;
+                                let z_scale = t_ratio.sqrt();
+                                if let Some(ref mut wg) = s.waveguide {
+                                    wg.wave_impedance_z0 = (wg.wave_impedance_z0 * z_scale).clamp(0.02, 5.0);
+                                }
+                                for entry in &mut next_preset.string_bank {
+                                    entry.tension_n *= t_ratio;
+                                    entry.wave_impedance_z0 = (entry.wave_impedance_z0 * z_scale).clamp(0.02, 5.0);
+                                }
+                            }
+                            changed = true;
+                        }
 
+                        let prev_b = s.inharmonicity_b;
                         let mut b_scaled = s.inharmonicity_b * 10_000.0;
                         ui.label(RichText::new("B×1e4").size(10.0).color(TEXT_MUTED));
                         if ui
@@ -2644,9 +2660,22 @@ fn draw_lab_physics_editor_card(
                             )
                             .changed()
                         {
-                            s.inharmonicity_b = (b_scaled * 1.0e-4).max(0.0);
+                            let next_b = (b_scaled * 1.0e-4).max(0.0);
+                            s.inharmonicity_b = next_b;
                             if let Some(ref mut wg) = s.waveguide {
-                                wg.inharmonicity_b = s.inharmonicity_b;
+                                wg.inharmonicity_b = next_b;
+                            }
+                            if !next_preset.string_bank.is_empty() {
+                                if prev_b > 1e-7 {
+                                    let ratio = (next_b / prev_b).clamp(0.0, 100.0);
+                                    for entry in &mut next_preset.string_bank {
+                                        entry.inharmonicity_b = (entry.inharmonicity_b * ratio).clamp(0.0, 0.02);
+                                    }
+                                } else {
+                                    for entry in &mut next_preset.string_bank {
+                                        entry.inharmonicity_b = next_b;
+                                    }
+                                }
                             }
                             changed = true;
                         }

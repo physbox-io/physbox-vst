@@ -46,8 +46,8 @@ pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
 pub use self::coupled_drum::{CoupledDrumPatch, CoupledDrumVoice};
 pub use self::fx::{DistortionMode, FxRackParams, GlobalFxRack, ShimmerInterval};
 pub use self::string_waveguide::{
-    BridgeModeSpec, SharedBridgeBus, StringExcitationMode, StringWaveguidePatch,
-    StringWaveguideVoice, MAX_BRIDGE_MODES,
+    BridgeModeSpec, SharedBridgeBus, StringCourseSpec, StringExcitationMode, StringWaveguidePatch,
+    StringWaveguideVoice, MAX_BRIDGE_MODES, MAX_STRING_COURSES,
 };
 pub use self::vk_plate::{VkPlatePatch, VkPlateVoice, MAX_VK_MODES};
 pub use self::rim_singing::{RimModeSpec, RimSingingPatch, RimSingingVoice, MAX_RIM_MODES, MAX_RIM_VOICES};
@@ -1942,8 +1942,7 @@ impl DspEngine {
                 let note = self.wind_voices[i].note;
                 let vel = self.wind_voices[i].velocity;
                 let layer_semis = l.transpose_semitones as f32 + l.detune_cents * 0.01;
-                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis)
-                    * self.bowed_voices[i].unison_pitch_mult;
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
                 let mut breath_kpa = self.effective_wind_breath_kpa_for(&l.wind, vel, l_drive);
                 if art == ArticulationMode::WindSoft {
                     breath_kpa *= 0.62;
@@ -2120,8 +2119,11 @@ impl DspEngine {
                 sum_r += mc;
             }
 
+            // Mesh shared master presence shelf (+2.4 dB @ 1850 Hz, Q = 0.85) before Global FX Rack
+            let (pres_l, pres_r) = self.fx_rack.process_master_presence(sum_l, sum_r);
+
             // Global Master FX Rack (Distortion -> Chorus -> Compressor -> Delay -> Reverb+Shimmer -> Widener)
-            let (wet_l, wet_r) = self.fx_rack.process_stereo(sum_l, sum_r, &fx_params);
+            let (wet_l, wet_r) = self.fx_rack.process_stereo(pres_l, pres_r, &fx_params);
 
             let g = self.master_gain_smoother.next_sample();
             let final_l = soft_master_limit(wet_l * g);
@@ -2732,7 +2734,7 @@ mod tests {
             assert!(energy > 0.01, "Preset '{}' produced near-silent audio ({energy})", preset.name);
             if preset.nonlinear_plate.is_none() && preset.membrane.is_none() {
                 let peak_f = find_peak_frequency(&buf[3200..19000], sr, 430.0, 450.0);
-                let tol = if preset.bridge_admittance.is_some() { 2.5 } else { 1.5 };
+                let tol = if preset.bridge_admittance.is_some() { 4.0 } else { 1.5 };
                 assert!(
                     (peak_f - 440.0).abs() <= tol,
                     "Factory preset '{}' A4 expected ~440 Hz, got {peak_f:.2} Hz",

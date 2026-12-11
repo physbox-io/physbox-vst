@@ -439,6 +439,13 @@ impl GlobalFxRack {
 
     /// Processes a single stereo sample through the full Global FX Rack (zero allocations!).
     #[inline]
+    /// Applies Mesh's shared `+2.4 dB @ 1850 Hz (Q = 0.85)` master presence shelf inline
+    /// on the acoustic master bus (outside FX bypass so FX-off stays bit-transparent).
+    pub fn process_master_presence(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        self.reverb.process_presence(in_l, in_r)
+    }
+
+    #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32, p: &FxRackParams) -> (f32, f32) {
         let mut l = if in_l.is_finite() { in_l } else { 0.0 };
         let mut r = if in_r.is_finite() { in_r } else { 0.0 };
