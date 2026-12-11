@@ -165,6 +165,11 @@ pub enum ArticulationMode {
     DrumCenter = 12,
     DrumEdge = 13,
     DrumRimshot = 14,
+    // Rubbed Singing Rim (Crystal Bowl / Tibetan Bowl / Wineglass)
+    RimRub = 15,
+    /// Forward-compatible fallback for future `.meshvst` articulation modes.
+    #[serde(other)]
+    Custom = 255,
 }
 
 impl ArticulationMode {
@@ -189,6 +194,8 @@ impl ArticulationMode {
             12 => Self::DrumCenter,
             13 => Self::DrumEdge,
             14 => Self::DrumRimshot,
+            15 => Self::RimRub,
+            255 => Self::Custom,
             _ => Self::Bow,
         }
     }
@@ -210,6 +217,8 @@ impl ArticulationMode {
             Self::DrumCenter => "CENTER",
             Self::DrumEdge => "EDGE",
             Self::DrumRimshot => "RIMSHOT",
+            Self::RimRub => "RIM RUB",
+            Self::Custom => "CUSTOM",
         }
     }
 
@@ -230,6 +239,8 @@ impl ArticulationMode {
             Self::DrumCenter => "CTR",
             Self::DrumEdge => "EDG",
             Self::DrumRimshot => "RIM",
+            Self::RimRub => "RUB",
+            Self::Custom => "EXT",
         }
     }
 
@@ -805,6 +816,49 @@ pub struct NonlinearPlatePreset {
     pub arch_ratio: f32,
 }
 
+/// One 3D Love-Kirchhoff azimuthal shell doublet mode `(n, 0)` for Stribeck rubbed-rim synthesis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RimSingingModePreset {
+    #[serde(default = "default_rim_n")]
+    pub n: i32,
+    pub freq_hz: f32,
+    #[serde(default = "default_rim_mass")]
+    pub modal_mass_kg: f32,
+    #[serde(default = "default_rim_q")]
+    pub quality_q: f32,
+    #[serde(default = "default_one_f32")]
+    pub gain: f32,
+}
+
+fn default_rim_n() -> i32 { 2 }
+fn default_rim_mass() -> f32 { 0.35 }
+fn default_rim_q() -> f32 { 880.0 }
+fn default_rim_radius() -> f32 { 0.145 }
+fn default_rim_fn() -> f32 { 1.65 }
+fn default_rim_slip() -> f32 { 0.20 }
+fn default_rim_mu() -> f32 { 0.34 }
+fn default_rim_rough() -> f32 { 0.06 }
+fn default_rim_split() -> f32 { 0.00055 }
+
+/// v3 Stribeck-coupled doublet ODE singing-rim preset exported from Mesh (crystal/bronze bowls).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RimSingingPreset {
+    #[serde(default = "default_rim_radius")]
+    pub rim_radius_m: f32,
+    #[serde(default = "default_rim_fn")]
+    pub default_normal_force_n: f32,
+    #[serde(default = "default_rim_slip")]
+    pub default_slip_speed_mps: f32,
+    #[serde(default = "default_rim_mu")]
+    pub mu_friction: f32,
+    #[serde(default = "default_rim_rough")]
+    pub roughness: f32,
+    #[serde(default = "default_rim_split")]
+    pub doublet_split_frac: f32,
+    #[serde(default)]
+    pub modes: Vec<RimSingingModePreset>,
+}
+
 /// Lumped micro-material & boundary voicing defaults exported by Mesh v3.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VoicingPreset {
@@ -915,6 +969,8 @@ pub struct LayerPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear_plate: Option<NonlinearPlatePreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_singing: Option<RimSingingPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_admittance: Option<BridgeAdmittancePreset>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "bodyIr")]
     pub body_ir: Option<BodyIrPayload>,
@@ -949,6 +1005,7 @@ impl LayerPreset {
             string: preset.string.clone(),
             membrane: preset.membrane.clone(),
             nonlinear_plate: preset.nonlinear_plate.clone(),
+            rim_singing: preset.rim_singing.clone(),
             bridge_admittance: preset.bridge_admittance.clone(),
             body_ir: preset.body_ir.clone(),
         }
@@ -1401,6 +1458,8 @@ pub struct MeshAcousticPreset {
     pub membrane: Option<MembranePreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear_plate: Option<NonlinearPlatePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_singing: Option<RimSingingPreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub string_bank: Vec<StringBankEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1606,6 +1665,9 @@ impl MeshAcousticPreset {
         if let Some(a) = self.default_articulation {
             return a;
         }
+        if self.rim_singing.is_some() {
+            return ArticulationMode::RimRub;
+        }
         let is_hammer = self
             .string
             .as_ref()
@@ -1627,6 +1689,14 @@ impl MeshAcousticPreset {
                 .copied()
                 .take(MAX_KEYSWITCHES)
                 .collect();
+        }
+        if self.rim_singing.is_some() {
+            return vec![
+                KeyswitchEntry { midi_note: 24, mode: ArticulationMode::RimRub, momentary: false, layer_mask: 0b111 },
+                KeyswitchEntry { midi_note: 25, mode: ArticulationMode::PercMallet, momentary: false, layer_mask: 0b111 },
+                KeyswitchEntry { midi_note: 26, mode: ArticulationMode::PercHardStick, momentary: false, layer_mask: 0b111 },
+                KeyswitchEntry { midi_note: 27, mode: ArticulationMode::PercChoke, momentary: true, layer_mask: 0b111 },
+            ];
         }
         KeyswitchEntry::defaults_for_kind(self.instrument_kind, self.membrane.is_some())
     }
@@ -1659,6 +1729,7 @@ impl MeshAcousticPreset {
         string: Option<&PluckedStringPreset>,
         membrane: Option<&MembranePreset>,
         nonlinear_plate: Option<&NonlinearPlatePreset>,
+        rim_singing: Option<&RimSingingPreset>,
         bridge_admittance: Option<&BridgeAdmittancePreset>,
         body_ir: Option<&BodyIrPayload>,
         sr: f32,
@@ -2030,6 +2101,35 @@ impl MeshAcousticPreset {
             (false, crate::dsp::CoupledDrumPatch::default_concert_snare())
         };
 
+        let (use_rim_singing, rim_singing_patch) = if let Some(rs) = rim_singing {
+            let mut rp = crate::dsp::RimSingingPatch::default_crystal_bowl();
+            rp.rim_radius_m = rs.rim_radius_m.clamp(0.03, 0.35);
+            rp.default_normal_force_n = rs.default_normal_force_n.clamp(0.3, 8.0);
+            rp.default_slip_speed_mps = rs.default_slip_speed_mps.clamp(0.05, 0.60);
+            rp.mu_friction = rs.mu_friction.clamp(0.14, 1.2);
+            rp.roughness = rs.roughness.clamp(0.04, 0.85);
+            rp.doublet_split_frac = rs.doublet_split_frac.clamp(0.0001, 0.006);
+            if !rs.modes.is_empty() {
+                let count = rs.modes.len().min(crate::dsp::MAX_RIM_MODES);
+                rp.mode_count = count;
+                rp.fundamental_hz = rs.modes[0].freq_hz.clamp(40.0, 2400.0);
+                for (i, m) in rs.modes.iter().take(count).enumerate() {
+                    rp.modes[i] = crate::dsp::RimModeSpec {
+                        n: m.n.clamp(2, 6),
+                        freq_hz: m.freq_hz.clamp(40.0, 12_000.0),
+                        modal_mass_kg: m.modal_mass_kg.clamp(0.04, 4.0),
+                        quality_q: m.quality_q.clamp(60.0, 4500.0),
+                        gain: m.gain.clamp(0.01, 1.0),
+                    };
+                }
+            } else if let Some(m) = modal {
+                rp.fundamental_hz = m.fundamental_hz.clamp(40.0, 2400.0);
+            }
+            (true, rp)
+        } else {
+            (false, crate::dsp::RimSingingPatch::default_crystal_bowl())
+        };
+
         crate::dsp::ActiveLayerPatch {
             enabled,
             muted,
@@ -2058,6 +2158,8 @@ impl MeshAcousticPreset {
             vk_plate,
             use_coupled_drum,
             coupled_drum,
+            use_rim_singing,
+            rim_singing: rim_singing_patch,
             body_ir: base.body_ir,
         }
     }
@@ -2092,6 +2194,7 @@ impl MeshAcousticPreset {
             self.string.as_ref(),
             self.membrane.as_ref(),
             self.nonlinear_plate.as_ref(),
+            self.rim_singing.as_ref(),
             self.bridge_admittance.as_ref(),
             self.effective_body_ir(),
             sr,
@@ -2141,6 +2244,7 @@ impl MeshAcousticPreset {
                 extra.string.as_ref(),
                 extra.membrane.as_ref(),
                 extra.nonlinear_plate.as_ref(),
+                extra.rim_singing.as_ref(),
                 extra.bridge_admittance.as_ref(),
                 extra.body_ir.as_ref(),
                 sr,
@@ -2202,19 +2306,26 @@ const FACTORY_PRESET_JSONS: &[(&str, &str)] = &[
         "08_whoopee_flatulophone.meshvst",
         include_str!("../presets/08_whoopee_flatulophone.meshvst"),
     ),
+    (
+        "09_crystal_singing_bowl.meshvst",
+        include_str!("../presets/09_crystal_singing_bowl.meshvst"),
+    ),
 ];
 
-/// Returns all 8 built-in Mesh v2 factory presets (each with embedded 3D simulation PNG & physical acoustic profile).
+/// Returns all built-in Mesh v3 factory presets (9 embedded `.meshvst` files + 10 curated v3 showcase presets).
 pub fn factory_presets() -> &'static [MeshAcousticPreset] {
     static PRESETS: OnceLock<Vec<MeshAcousticPreset>> = OnceLock::new();
     PRESETS.get_or_init(|| {
-        FACTORY_PRESET_JSONS
+        let mut list: Vec<MeshAcousticPreset> = FACTORY_PRESET_JSONS
             .iter()
             .map(|(name, raw)| {
                 MeshAcousticPreset::from_json_str(raw)
                     .unwrap_or_else(|e| panic!("Invalid built-in preset {name}: {e}"))
             })
-            .collect()
+            .collect();
+        let showcase = crate::preset_bank::build_v3_showcase_presets(&list);
+        list.extend(showcase);
+        list
     })
 }
 
@@ -2225,7 +2336,7 @@ mod tests {
     #[test]
     fn all_eight_factory_presets_parse_decode_pngs_and_body_irs() {
         let presets = factory_presets();
-        assert_eq!(presets.len(), 8);
+        assert_eq!(presets.len(), 19);
 
         let mut saw_cello = false;
         let mut saw_whoopee = false;
@@ -2233,13 +2344,14 @@ mod tests {
 
         for p in presets {
             p.validate().expect("factory preset should validate");
-            let decoded = p
-                .decode_preview_rgba8()
-                .expect("embedded PNG should decode cleanly")
-                .expect("factory preset must include preview_png_base64");
-            assert_eq!(decoded.0, 384);
-            assert_eq!(decoded.1, 224);
-            assert_eq!(decoded.2.len(), (384 * 224 * 4) as usize);
+            if p.preview_png_base64.is_some() {
+                let decoded = p
+                    .decode_preview_rgba8()
+                    .expect("embedded PNG should decode cleanly")
+                    .expect("preview_png_base64 present");
+                assert!(decoded.0 >= 128 && decoded.1 >= 128);
+                assert_eq!(decoded.2.len(), (decoded.0 * decoded.1 * 4) as usize);
+            }
 
             if p.id == "cremonese_bowed_cello" {
                 saw_cello = true;

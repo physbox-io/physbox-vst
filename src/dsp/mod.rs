@@ -36,6 +36,7 @@ pub mod coupled_drum;
 pub mod fx;
 pub mod modal;
 pub mod reverb;
+pub mod rim_singing;
 pub mod string_waveguide;
 pub mod vk_plate;
 pub mod wind;
@@ -49,6 +50,7 @@ pub use self::string_waveguide::{
     StringWaveguideVoice, MAX_BRIDGE_MODES,
 };
 pub use self::vk_plate::{VkPlatePatch, VkPlateVoice, MAX_VK_MODES};
+pub use self::rim_singing::{RimModeSpec, RimSingingPatch, RimSingingVoice, MAX_RIM_MODES, MAX_RIM_VOICES};
 
 pub const MAX_VK_VOICES: usize = 8;
 pub const MAX_DRUM_VOICES: usize = 4;
@@ -104,6 +106,8 @@ pub struct ActiveLayerPatch {
     pub vk_plate: VkPlatePatch,
     pub use_coupled_drum: bool,
     pub coupled_drum: CoupledDrumPatch,
+    pub use_rim_singing: bool,
+    pub rim_singing: RimSingingPatch,
     pub body_ir: Option<Arc<BodyIrPatch>>,
 }
 
@@ -137,6 +141,8 @@ impl ActiveLayerPatch {
             vk_plate: VkPlatePatch::default_b20_crash_cymbal(),
             use_coupled_drum: false,
             coupled_drum: CoupledDrumPatch::default_concert_snare(),
+            use_rim_singing: false,
+            rim_singing: RimSingingPatch::default_crystal_bowl(),
             body_ir: None,
         }
     }
@@ -193,6 +199,8 @@ impl ActiveLayerPatch {
             vk_plate: VkPlatePatch::default_b20_crash_cymbal(),
             use_coupled_drum: false,
             coupled_drum: CoupledDrumPatch::default_concert_snare(),
+            use_rim_singing: false,
+            rim_singing: RimSingingPatch::default_crystal_bowl(),
             body_ir,
         }
     }
@@ -792,6 +800,9 @@ pub struct DspEngine {
     drum_voices: Box<[CoupledDrumVoice; MAX_DRUM_VOICES]>,
     drum_voice_layer: [u8; MAX_DRUM_VOICES],
 
+    rim_voices: Box<[RimSingingVoice; MAX_RIM_VOICES]>,
+    rim_voice_layer: [u8; MAX_RIM_VOICES],
+
     body_convolvers: Box<[BodyConvolver; MAX_LAYERS]>,
     fx_rack: GlobalFxRack,
     master_gain_smoother: OnePoleSmoother,
@@ -831,6 +842,7 @@ impl DspEngine {
         let modal_voices = Box::new(std::array::from_fn(|i| ModalSynthVoice::new(i, sr)));
         let vk_plate_voices = Box::new(std::array::from_fn(|i| VkPlateVoice::new(i, sr)));
         let drum_voices = Box::new(std::array::from_fn(|i| CoupledDrumVoice::new(i, sr)));
+        let rim_voices = Box::new(std::array::from_fn(|i| RimSingingVoice::new(i, sr)));
         let body_convolvers = Box::new(std::array::from_fn(|_| BodyConvolver::new()));
         let bridge_buses = Box::new(std::array::from_fn(|_| SharedBridgeBus::new()));
         let default_patch = ActiveDspPatch::default();
@@ -853,6 +865,8 @@ impl DspEngine {
             vk_plate_voice_layer: [0; MAX_VK_VOICES],
             drum_voices,
             drum_voice_layer: [0; MAX_DRUM_VOICES],
+            rim_voices,
+            rim_voice_layer: [0; MAX_RIM_VOICES],
             body_convolvers,
             fx_rack: GlobalFxRack::new(),
             master_gain_smoother: OnePoleSmoother::new(0.90),
@@ -892,6 +906,9 @@ impl DspEngine {
             v.set_sample_rate(sr);
         }
         for v in self.drum_voices.iter_mut() {
+            v.set_sample_rate(sr);
+        }
+        for v in self.rim_voices.iter_mut() {
             v.set_sample_rate(sr);
         }
         let disabled_ir = BodyIrPatch::disabled();
@@ -940,6 +957,9 @@ impl DspEngine {
         for v in self.drum_voices.iter_mut() {
             v.reset();
         }
+        for v in self.rim_voices.iter_mut() {
+            v.reset();
+        }
         for bus in self.bridge_buses.iter_mut() {
             bus.clear();
         }
@@ -965,6 +985,11 @@ impl DspEngine {
                     v.set_choke(true);
                 }
             }
+            for v in self.rim_voices.iter_mut() {
+                if v.active {
+                    v.set_choke(true);
+                }
+            }
             return;
         }
         self.active_articulation = mode;
@@ -979,9 +1004,9 @@ impl DspEngine {
     pub fn set_patch(&mut self, next_patch: ActiveDspPatch) {
         let prev_kind = self.patch.kind;
         let prev_layer_kinds = [
-            (self.patch.layers[0].kind, self.patch.layers[0].use_vk_plate, self.patch.layers[0].use_coupled_drum),
-            (self.patch.layers[1].kind, self.patch.layers[1].use_vk_plate, self.patch.layers[1].use_coupled_drum),
-            (self.patch.layers[2].kind, self.patch.layers[2].use_vk_plate, self.patch.layers[2].use_coupled_drum),
+            (self.patch.layers[0].kind, self.patch.layers[0].use_vk_plate, self.patch.layers[0].use_coupled_drum, self.patch.layers[0].use_rim_singing),
+            (self.patch.layers[1].kind, self.patch.layers[1].use_vk_plate, self.patch.layers[1].use_coupled_drum, self.patch.layers[1].use_rim_singing),
+            (self.patch.layers[2].kind, self.patch.layers[2].use_vk_plate, self.patch.layers[2].use_coupled_drum, self.patch.layers[2].use_rim_singing),
         ];
         let kind_changed = prev_kind != next_patch.kind;
         *self.patch = next_patch;
@@ -1001,6 +1026,7 @@ impl DspEngine {
                 self.patch.layers[li].kind,
                 self.patch.layers[li].use_vk_plate,
                 self.patch.layers[li].use_coupled_drum,
+                self.patch.layers[li].use_rim_singing,
             );
             if prev_layer_kinds[li] != cur {
                 let li_u8 = li as u8;
@@ -1027,6 +1053,11 @@ impl DspEngine {
                 for (i, v) in self.drum_voices.iter_mut().enumerate() {
                     if v.active && self.drum_voice_layer[i] == li_u8 {
                         v.release(0.035);
+                    }
+                }
+                for (i, v) in self.rim_voices.iter_mut().enumerate() {
+                    if v.active && self.rim_voice_layer[i] == li_u8 {
+                        v.set_choke(true);
                     }
                 }
             }
@@ -1328,6 +1359,24 @@ impl DspEngine {
                     has_ir,
                     &self.patch.layers[layer_idx].string_wg,
                 );
+            } else if self.patch.layers[layer_idx].use_rim_singing
+                && matches!(art, ArticulationMode::RimRub)
+            {
+                let slot_idx = self.select_rim_voice_slot(note, layer_idx as u8);
+                let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
+                let expr_drive = l_drive * (0.35 + 0.65 * self.cc11_expression);
+                self.rim_voice_layer[slot_idx] = layer_idx as u8;
+                self.rim_voices[slot_idx].trigger(
+                    note,
+                    target_hz,
+                    vel,
+                    expr_drive,
+                    l_damp,
+                    &self.patch.layers[layer_idx].rim_singing,
+                );
+                if self.choke_held {
+                    self.rim_voices[slot_idx].set_choke(true);
+                }
             } else if self.patch.layers[layer_idx].use_vk_plate {
                 let slot_idx = self.select_vk_plate_voice_slot(note, layer_idx as u8);
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
@@ -1438,6 +1487,11 @@ impl DspEngine {
                         v.set_choke(false);
                     }
                 }
+                for v in self.rim_voices.iter_mut() {
+                    if v.active {
+                        v.set_choke(false);
+                    }
+                }
             }
             return;
         }
@@ -1471,6 +1525,11 @@ impl DspEngine {
                 }
             }
         }
+        for v in self.rim_voices.iter_mut() {
+            if v.active && v.held && v.note == note && !self.sustain_pedal {
+                v.release();
+            }
+        }
     }
 
     /// Sets normalized MIDI pitch bend in `[-1.0, +1.0]`.
@@ -1490,12 +1549,24 @@ impl DspEngine {
         match cc {
             1 => {
                 self.cc1_mod_wheel = val;
+                let expr = (0.5 + val * 0.85) * (0.35 + 0.65 * self.cc11_expression);
+                for v in self.rim_voices.iter_mut() {
+                    if v.active && v.held {
+                        v.set_expression(expr);
+                    }
+                }
             }
             2 => {
                 self.cc2_breath = Some(val);
             }
             11 => {
                 self.cc11_expression = val;
+                let expr = (0.5 + self.cc1_mod_wheel * 0.85) * (0.35 + 0.65 * val);
+                for v in self.rim_voices.iter_mut() {
+                    if v.active && v.held {
+                        v.set_expression(expr);
+                    }
+                }
             }
             64 => {
                 let down = val >= 0.5;
@@ -1547,6 +1618,9 @@ impl DspEngine {
                 for v in self.drum_voices.iter_mut() {
                     v.reset();
                 }
+                for v in self.rim_voices.iter_mut() {
+                    v.reset();
+                }
                 for bus in self.bridge_buses.iter_mut() {
                     bus.clear();
                 }
@@ -1589,6 +1663,11 @@ impl DspEngine {
                 for v in self.drum_voices.iter_mut() {
                     if v.active {
                         v.release(rel);
+                    }
+                }
+                for v in self.rim_voices.iter_mut() {
+                    if v.active {
+                        v.release();
                     }
                 }
             }
@@ -1724,6 +1803,25 @@ impl DspEngine {
             }
         }
         self.drum_voices
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| v.age_samples)
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn select_rim_voice_slot(&self, note: u8, layer_idx: u8) -> usize {
+        for (i, v) in self.rim_voices.iter().enumerate() {
+            if v.active && v.note == note && self.rim_voice_layer[i] == layer_idx {
+                return i;
+            }
+        }
+        for (i, v) in self.rim_voices.iter().enumerate() {
+            if !v.active {
+                return i;
+            }
+        }
+        self.rim_voices
             .iter()
             .enumerate()
             .max_by_key(|(_, v)| v.age_samples)
@@ -1922,6 +2020,18 @@ impl DspEngine {
                     }
                 }
             }
+            for i in 0..MAX_RIM_VOICES {
+                if self.rim_voices[i].active {
+                    let li = (self.rim_voice_layer[i] as usize).min(MAX_LAYERS - 1);
+                    let (dl, dr) = self.rim_voices[i].render_sample();
+                    dry_l[li] += dl;
+                    dry_r[li] += dr;
+                    if layer_has_ir[li] {
+                        send_l[li] += dl * 0.45;
+                        send_r[li] += dr * 0.45;
+                    }
+                }
+            }
 
             let mut sum_l = 0.0_f32;
             let mut sum_r = 0.0_f32;
@@ -2013,6 +2123,18 @@ impl DspEngine {
             if v.active {
                 active_count += 1;
                 if !v.releasing {
+                    if v.note < 64 {
+                        lo |= 1_u64 << v.note;
+                    } else if v.note < 128 {
+                        hi |= 1_u64 << (v.note - 64);
+                    }
+                }
+            }
+        }
+        for v in self.rim_voices.iter() {
+            if v.active {
+                active_count += 1;
+                if v.held {
                     if v.note < 64 {
                         lo |= 1_u64 << v.note;
                     } else if v.note < 128 {

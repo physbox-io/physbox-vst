@@ -24,8 +24,10 @@ const CHORUS_BUF_MASK: usize = CHORUS_BUF_LEN - 1;
 const DELAY_BUF_LEN: usize = 262_144; // ~5.46 s @ 48 kHz, ~1.36 s @ 192 kHz
 const DELAY_BUF_MASK: usize = DELAY_BUF_LEN - 1;
 
-const SHIMMER_BUF_LEN: usize = 8192;
+const SHIMMER_BUF_LEN: usize = 16_384;
 const SHIMMER_BUF_MASK: usize = SHIMMER_BUF_LEN - 1;
+const SHIMMER_AP_LEN_L: usize = 337;
+const SHIMMER_AP_LEN_R: usize = 419;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistortionMode {
@@ -186,12 +188,12 @@ impl GranularPitchShifter {
             buf: vec![0.0; SHIMMER_BUF_LEN].into_boxed_slice(),
             w_idx: 0,
             phase: 0.0,
-            grain_len: 2160.0, // 45 ms @ 48 kHz
+            grain_len: 4320.0, // 90 ms @ 48 kHz for silky, warble-free pitch shift
         }
     }
 
     fn initialize(&mut self, sr: f32) {
-        self.grain_len = (0.045 * sr).clamp(512.0, (SHIMMER_BUF_LEN as f32) * 0.45);
+        self.grain_len = (0.090 * sr).clamp(1024.0, (SHIMMER_BUF_LEN as f32) * 0.45);
         self.reset();
     }
 
@@ -269,10 +271,18 @@ pub struct GlobalFxRack {
     reverb: StudioChamberReverb,
     shimmer_l: GranularPitchShifter,
     shimmer_r: GranularPitchShifter,
+    shimmer_ap_l: [f32; SHIMMER_AP_LEN_L],
+    shimmer_ap_r: [f32; SHIMMER_AP_LEN_R],
+    shimmer_ap_idx_l: usize,
+    shimmer_ap_idx_r: usize,
     shimmer_fb_l: f32,
     shimmer_fb_r: f32,
-    shimmer_lp_l: f32,
-    shimmer_lp_r: f32,
+    shimmer_hp_l: f32,
+    shimmer_hp_r: f32,
+    shimmer_lp1_l: f32,
+    shimmer_lp1_r: f32,
+    shimmer_lp2_l: f32,
+    shimmer_lp2_r: f32,
 
     // 6. Stereo Widener state (Side-channel Bass Mono-Maker LP)
     side_bass_lp: f32,
@@ -307,10 +317,18 @@ impl GlobalFxRack {
             reverb: StudioChamberReverb::new(),
             shimmer_l: GranularPitchShifter::new(),
             shimmer_r: GranularPitchShifter::new(),
+            shimmer_ap_l: [0.0; SHIMMER_AP_LEN_L],
+            shimmer_ap_r: [0.0; SHIMMER_AP_LEN_R],
+            shimmer_ap_idx_l: 0,
+            shimmer_ap_idx_r: 0,
             shimmer_fb_l: 0.0,
             shimmer_fb_r: 0.0,
-            shimmer_lp_l: 0.0,
-            shimmer_lp_r: 0.0,
+            shimmer_hp_l: 0.0,
+            shimmer_hp_r: 0.0,
+            shimmer_lp1_l: 0.0,
+            shimmer_lp1_r: 0.0,
+            shimmer_lp2_l: 0.0,
+            shimmer_lp2_r: 0.0,
             side_bass_lp: 0.0,
         };
         rack.initialize(48_000.0);
@@ -345,10 +363,18 @@ impl GlobalFxRack {
         self.reverb.reset();
         self.shimmer_l.reset();
         self.shimmer_r.reset();
+        self.shimmer_ap_l.fill(0.0);
+        self.shimmer_ap_r.fill(0.0);
+        self.shimmer_ap_idx_l = 0;
+        self.shimmer_ap_idx_r = 0;
         self.shimmer_fb_l = 0.0;
         self.shimmer_fb_r = 0.0;
-        self.shimmer_lp_l = 0.0;
-        self.shimmer_lp_r = 0.0;
+        self.shimmer_hp_l = 0.0;
+        self.shimmer_hp_r = 0.0;
+        self.shimmer_lp1_l = 0.0;
+        self.shimmer_lp1_r = 0.0;
+        self.shimmer_lp2_l = 0.0;
+        self.shimmer_lp2_r = 0.0;
         self.side_bass_lp = 0.0;
     }
 
@@ -538,7 +564,7 @@ impl GlobalFxRack {
             r += dr * mix;
         }
 
-        // 5. Studio Chamber Reverb + Pitch-Shifted Shimmer
+        // 5. Studio Chamber Reverb + Diffused Pitch-Shifted Shimmer
         let rev_mix = if p.reverb_on {
             p.reverb_mix.clamp(0.0, 1.0)
         } else {
@@ -550,33 +576,64 @@ impl GlobalFxRack {
             0.0
         };
         if rev_mix > 1e-4 || shim_amt > 1e-4 {
-            let eff_rev_mix = rev_mix.max(shim_amt * 0.45);
-            let shim_inj = shim_amt * 0.48;
-            let rev_in_l = l + self.shimmer_fb_l * shim_inj;
-            let rev_in_r = r + self.shimmer_fb_r * shim_inj;
-            let (out_l, out_r) = self.reverb.process_stereo(rev_in_l, rev_in_r, eff_rev_mix);
+            let eff_rev_mix = rev_mix.max(shim_amt * 0.42);
+            // Inject diffused, band-limited pitch-shifted shimmer softly back into the reverb tank
+            let shim_inj = (shim_amt * 0.42).min(0.42);
+            let tank_in_l = l + (self.shimmer_fb_l * shim_inj).tanh() * 0.85;
+            let tank_in_r = r + (self.shimmer_fb_r * shim_inj).tanh() * 0.85;
+
+            // 100% pure wet reverb tail (zero dry comb-filtering!)
+            let (wet_l, wet_r) = self.reverb.process_wet_only(tank_in_l, tank_in_r);
 
             if shim_amt > 1e-4 {
-                let wet_est_l = out_l - l * (1.0 - eff_rev_mix * 0.5);
-                let wet_est_r = out_r - r * (1.0 - eff_rev_mix * 0.5);
                 let ratio = p.shimmer_interval.ratio();
-                let sl = self.shimmer_l.process(wet_est_l, ratio);
-                let sr_s = self.shimmer_r.process(wet_est_r, ratio);
-                // Warm 6.2 kHz lowpass on shimmer feedback so octave-up blooms silkily
-                let alpha_s = (TAU * 6200.0 / sr).clamp(0.05, 0.72);
-                self.shimmer_lp_l = flush_denormal(self.shimmer_lp_l + alpha_s * (sl - self.shimmer_lp_l));
-                self.shimmer_lp_r = flush_denormal(self.shimmer_lp_r + alpha_s * (sr_s - self.shimmer_lp_r));
-                // Cross-feed shimmer L/R for lush stereo halo
-                self.shimmer_fb_l = self.shimmer_lp_r.clamp(-1.2, 1.2);
-                self.shimmer_fb_r = self.shimmer_lp_l.clamp(-1.2, 1.2);
-                l = out_l + self.shimmer_lp_l * shim_amt * 0.45;
-                r = out_r + self.shimmer_lp_r * shim_amt * 0.45;
+                // 320 Hz highpass on wet tail before pitch-shift prevents muddy low-end rumble
+                let alpha_hp = (TAU * 320.0 / sr).clamp(0.005, 0.25);
+                self.shimmer_hp_l = flush_denormal(self.shimmer_hp_l + alpha_hp * (wet_l - self.shimmer_hp_l));
+                self.shimmer_hp_r = flush_denormal(self.shimmer_hp_r + alpha_hp * (wet_r - self.shimmer_hp_r));
+                let hp_l = wet_l - self.shimmer_hp_l;
+                let hp_r = wet_r - self.shimmer_hp_r;
+
+                // 90 ms dual-head Hann granular pitch shift
+                let shifted_l = self.shimmer_l.process(hp_l, ratio);
+                let shifted_r = self.shimmer_r.process(hp_r, ratio);
+
+                // Post-shift Schroeder allpass diffusion smears grain transitions into silk
+                let ap_dl = self.shimmer_ap_l[self.shimmer_ap_idx_l];
+                let diff_l = -0.58 * shifted_l + ap_dl;
+                self.shimmer_ap_l[self.shimmer_ap_idx_l] = flush_denormal(shifted_l + 0.58 * diff_l);
+                self.shimmer_ap_idx_l += 1;
+                if self.shimmer_ap_idx_l >= SHIMMER_AP_LEN_L {
+                    self.shimmer_ap_idx_l = 0;
+                }
+
+                let ap_dr = self.shimmer_ap_r[self.shimmer_ap_idx_r];
+                let diff_r = -0.58 * shifted_r + ap_dr;
+                self.shimmer_ap_r[self.shimmer_ap_idx_r] = flush_denormal(shifted_r + 0.58 * diff_r);
+                self.shimmer_ap_idx_r += 1;
+                if self.shimmer_ap_idx_r >= SHIMMER_AP_LEN_R {
+                    self.shimmer_ap_idx_r = 0;
+                }
+
+                // 2-pole 4.6 kHz warm silk lowpass on shimmer halo
+                let alpha_lp = (TAU * 4600.0 / sr).clamp(0.05, 0.65);
+                self.shimmer_lp1_l = flush_denormal(self.shimmer_lp1_l + alpha_lp * (diff_l - self.shimmer_lp1_l));
+                self.shimmer_lp2_l = flush_denormal(self.shimmer_lp2_l + alpha_lp * (self.shimmer_lp1_l - self.shimmer_lp2_l));
+                self.shimmer_lp1_r = flush_denormal(self.shimmer_lp1_r + alpha_lp * (diff_r - self.shimmer_lp1_r));
+                self.shimmer_lp2_r = flush_denormal(self.shimmer_lp2_r + alpha_lp * (self.shimmer_lp1_r - self.shimmer_lp2_r));
+
+                // Cross-feed stereo shimmer feedback
+                self.shimmer_fb_l = self.shimmer_lp2_r.clamp(-1.0, 1.0);
+                self.shimmer_fb_r = self.shimmer_lp2_l.clamp(-1.0, 1.0);
             } else {
-                self.shimmer_fb_l *= 0.99;
-                self.shimmer_fb_r *= 0.99;
-                l = out_l;
-                r = out_r;
+                self.shimmer_fb_l *= 0.992;
+                self.shimmer_fb_r *= 0.992;
             }
+
+            let dry_g = (1.0 - 0.42 * eff_rev_mix).clamp(0.0, 1.0);
+            let wet_g = eff_rev_mix * 1.15;
+            l = l * dry_g + wet_l * wet_g;
+            r = r * dry_g + wet_r * wet_g;
         }
 
         // 6. Stereo Widener (M/S width + Side-channel Bass Mono-Maker HPF)

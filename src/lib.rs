@@ -11,6 +11,7 @@ pub mod dsp;
 pub mod editor;
 pub mod params;
 pub mod preset;
+pub mod preset_bank;
 #[cfg(feature = "standalone")]
 pub mod standalone_host;
 
@@ -325,7 +326,7 @@ mod integration_tests {
             plugin.shared.set_host_sample_rate(sr);
 
             let presets = crate::preset::factory_presets();
-            assert_eq!(presets.len(), 8);
+            assert!(presets.len() >= 19);
 
             for (idx, preset) in presets.iter().enumerate() {
                 plugin

@@ -175,14 +175,19 @@ pub fn show_preset_bank_drawer(
                             .corner_radius(CornerRadius::same(5))
                             .inner_margin(egui::Margin::symmetric(6, 4));
 
+                        let is_multi = !p.extra_layers.is_empty();
+                        let layer_cnt = 1 + p.extra_layers.len();
                         row_frame.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.set_min_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                // Line 1: Full-width truncated preset title (never overlaps buttons!)
                                 let resp = ui
                                     .add(
                                         egui::Button::new(
                                             RichText::new(&p.name)
                                                 .font(FontId::new(10.5, FontFamily::Proportional))
+                                                .strong()
                                                 .color(if is_cur {
                                                     Color32::WHITE
                                                 } else {
@@ -194,66 +199,99 @@ pub fn show_preset_bank_drawer(
                                     )
                                     .on_hover_text(&p.description);
                                 if resp.clicked() {
-                                    if selected_layer == 0 {
+                                    if is_multi || selected_layer == 0 {
                                         shared.select_factory_preset(idx);
                                     } else {
                                         shared.load_preset_into_layer(selected_layer, p);
                                     }
                                 }
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("+L3")
-                                                        .font(FontId::new(
-                                                            8.5,
-                                                            FontFamily::Monospace,
-                                                        ))
-                                                        .color(ACCENT_VIOLET),
-                                                )
-                                                .fill(Color32::from_rgb(26, 28, 36))
-                                                .min_size(Vec2::new(24.0, 16.0)),
-                                            )
-                                            .on_hover_text("Stack into Layer 3")
-                                            .clicked()
-                                        {
-                                            shared.load_preset_into_layer(2, p);
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("+L2")
-                                                        .font(FontId::new(
-                                                            8.5,
-                                                            FontFamily::Monospace,
-                                                        ))
-                                                        .color(ACCENT_AMBER),
-                                                )
-                                                .fill(Color32::from_rgb(26, 28, 36))
-                                                .min_size(Vec2::new(24.0, 16.0)),
-                                            )
-                                            .on_hover_text("Stack into Layer 2")
-                                            .clicked()
-                                        {
-                                            shared.load_preset_into_layer(1, p);
-                                        }
-                                        let tag = match p.instrument_kind {
-                                            InstrumentKind::WindBore => "WND",
+                                // Line 2: Engine / Layer badge on left, Load / +L2 / +L3 on right
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let tag = if is_multi {
+                                        if layer_cnt >= 3 { "3-LAY" } else { "2-LAY" }
+                                    } else {
+                                        match p.instrument_kind {
+                                            InstrumentKind::WindBore => "WIND",
                                             InstrumentKind::BowedString => "BOW",
                                             InstrumentKind::PluckedString => "STR",
-                                            InstrumentKind::ModalPercussion => "PRC",
-                                        };
-                                        ui.label(
-                                            RichText::new(tag)
-                                                .font(FontId::new(8.0, FontFamily::Monospace))
-                                                .strong()
-                                                .color(badge_col),
-                                        );
-                                    },
-                                );
+                                            InstrumentKind::ModalPercussion => "PERC",
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(tag)
+                                            .font(FontId::new(8.5, FontFamily::Monospace))
+                                            .strong()
+                                            .color(if is_multi { ACCENT_AMBER } else { badge_col }),
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !is_multi {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("+L3")
+                                                                .font(FontId::new(
+                                                                    8.5,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(ACCENT_ROSE),
+                                                        )
+                                                        .fill(Color32::from_rgb(26, 28, 36))
+                                                        .min_size(Vec2::new(26.0, 16.0)),
+                                                    )
+                                                    .on_hover_text("Stack into Layer 3")
+                                                    .clicked()
+                                                {
+                                                    shared.load_preset_into_layer(2, p);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("+L2")
+                                                                .font(FontId::new(
+                                                                    8.5,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(ACCENT_AMBER),
+                                                        )
+                                                        .fill(Color32::from_rgb(26, 28, 36))
+                                                        .min_size(Vec2::new(26.0, 16.0)),
+                                                    )
+                                                    .on_hover_text("Stack into Layer 2")
+                                                    .clicked()
+                                                {
+                                                    shared.load_preset_into_layer(1, p);
+                                                }
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Load")
+                                                            .font(FontId::new(
+                                                                8.5,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(ACCENT_CYAN),
+                                                    )
+                                                    .fill(Color32::from_rgb(24, 30, 38))
+                                                    .min_size(Vec2::new(34.0, 16.0)),
+                                                )
+                                                .on_hover_text(if is_multi {
+                                                    "Load full multi-layer preset"
+                                                } else {
+                                                    "Load as full preset"
+                                                })
+                                                .clicked()
+                                            {
+                                                shared.select_factory_preset(idx);
+                                            }
+                                        },
+                                    );
+                                });
                             });
                         });
                     }
@@ -845,10 +883,11 @@ pub fn draw_layer_scalar_control(
     let hi = *range.end();
     let span = (hi - lo).max(1e-5);
     ui.allocate_ui_with_layout(
-        Vec2::new(width, 96.0),
+        Vec2::new(width, 102.0),
         egui::Layout::top_down(egui::Align::Center),
         |ui| {
             let dial_d = 46.0_f32;
+            ui.add_space(4.0);
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dial_d), egui::Sense::drag());
             if resp.dragged() {
                 let delta = -resp.drag_delta().y / 120.0;

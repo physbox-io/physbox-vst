@@ -289,6 +289,78 @@ impl StudioChamberReverb {
             flush_denormal(pres_r * dry + wet_r * wet),
         )
     }
+
+    /// Processes a single stereo sample through the chamber reverb tank and returns the
+    /// **100% pure wet** stereo reflection + FDN tail (no dry bleed, no presence EQ coloration).
+    #[inline]
+    pub fn process_wet_only(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let w = self.early_write;
+        self.early_buf_l[w] = in_l;
+        self.early_buf_r[w] = in_r;
+
+        let elen = self.early_len;
+        let mut early_l = 0.0_f32;
+        for &(off, amp) in &self.early_offsets_l {
+            let r_idx = if w >= off { w - off } else { elen + w - off };
+            early_l += self.early_buf_l[r_idx] * amp;
+        }
+        let mut early_r = 0.0_f32;
+        for &(off, amp) in &self.early_offsets_r {
+            let r_idx = if w >= off { w - off } else { elen + w - off };
+            early_r += self.early_buf_r[r_idx] * amp;
+        }
+
+        self.early_write += 1;
+        if self.early_write >= elen {
+            self.early_write = 0;
+        }
+
+        let mono_in = 0.5 * (in_l + in_r) + 0.25 * (early_l + early_r);
+        let diff0 = Self::process_allpass(
+            &mut self.diff_buf_0,
+            &mut self.diff_idx_0,
+            self.diff_len_0,
+            mono_in,
+            0.52,
+        );
+        let diff1 = Self::process_allpass(
+            &mut self.diff_buf_1,
+            &mut self.diff_idx_1,
+            self.diff_len_1,
+            diff0,
+            0.48,
+        );
+
+        let mut d_out = [0.0_f32; 4];
+        for i in 0..4 {
+            let raw = self.fdn_bufs[i][self.fdn_idx[i]];
+            self.fdn_lp[i] = flush_denormal(self.fdn_lp[i] + self.lp_damp * (raw - self.fdn_lp[i]));
+            self.fdn_hp[i] =
+                flush_denormal(self.fdn_hp[i] + self.hp_damp * (self.fdn_lp[i] - self.fdn_hp[i]));
+            d_out[i] = self.fdn_lp[i] - self.fdn_hp[i];
+        }
+
+        let sum_d = 0.5 * (d_out[0] + d_out[1] + d_out[2] + d_out[3]);
+        let side_in = 0.25 * (in_l - in_r);
+        let excites = [
+            diff1 + side_in,
+            diff1 - side_in,
+            -diff1 + side_in,
+            -diff1 - side_in,
+        ];
+
+        for i in 0..4 {
+            let fb = (d_out[i] - sum_d) * self.fdn_gains[i] + excites[i] * 0.28;
+            let idx = self.fdn_idx[i];
+            self.fdn_bufs[i][idx] = flush_denormal(fb);
+            let next = idx + 1;
+            self.fdn_idx[i] = if next >= self.fdn_len[i] { 0 } else { next };
+        }
+
+        let tail_l = (d_out[0] + d_out[2]) * 0.36;
+        let tail_r = (d_out[1] + d_out[3]) * 0.36;
+        (flush_denormal(early_l + tail_l), flush_denormal(early_r + tail_r))
+    }
 }
 
 #[cfg(test)]
