@@ -333,8 +333,7 @@ impl CoupledDrumVoice {
 
         for z in 0..nz {
             let z_off = z * self.n2;
-            for m in 0..self.active_mem_count {
-                let idx2 = self.active_mem_idx[m];
+            for &idx2 in &self.active_mem_idx[..self.active_mem_count] {
                 cav_mask[z_off + idx2] = true;
             }
         }

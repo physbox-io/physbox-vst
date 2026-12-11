@@ -109,12 +109,12 @@ impl BodyIrPatch {
             }
             let r_len = r_slice.len().min(copy_len);
             let mut rv = Vec::with_capacity(copy_len);
-            for i in 0..copy_len {
-                let s = if i < r_len { r_slice[i] } else { 0.0 };
+            for &s in &r_slice[..r_len] {
                 let clean = if s.is_finite() { s } else { 0.0 };
                 rv.push(clean);
                 peak = peak.max(clean.abs());
             }
+            rv.resize(copy_len, 0.0);
             Some(rv)
         });
         if peak < 1.0e-8 {

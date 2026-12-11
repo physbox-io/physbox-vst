@@ -1697,10 +1697,9 @@ impl MeshAcousticPreset {
         let rev = self.effective_macro_defaults().reverb_mix;
         self.default_fx
             .map(|f| f.to_dsp(rev))
-            .unwrap_or_else(|| {
-                let mut f = crate::dsp::FxRackParams::default();
-                f.reverb_mix = rev;
-                f
+            .unwrap_or_else(|| crate::dsp::FxRackParams {
+                reverb_mix: rev,
+                ..Default::default()
             })
     }
 

@@ -1109,12 +1109,11 @@ impl DspEngine {
     #[inline]
     fn find_keyswitch(&self, note: u8, offset: Option<i16>) -> Option<KeyswitchEntry> {
         let off = offset?;
-        for i in 0..self.patch.keyswitch_count.min(MAX_KEYSWITCHES) {
-            if let Some(ks) = self.patch.keyswitches[i] {
-                let mapped = ks.midi_note as i16 + off;
-                if mapped >= 0 && mapped <= 127 && mapped as u8 == note {
-                    return Some(ks);
-                }
+        let count = self.patch.keyswitch_count.min(MAX_KEYSWITCHES);
+        for ks in self.patch.keyswitches[..count].iter().flatten().copied() {
+            let mapped = ks.midi_note as i16 + off;
+            if (0..=127).contains(&mapped) && mapped as u8 == note {
+                return Some(ks);
             }
         }
         None
@@ -1127,10 +1126,7 @@ impl DspEngine {
             return false;
         }
         let any_solo = self.patch.layers.iter().any(|x| x.enabled && x.solo);
-        if any_solo && !l.solo {
-            return false;
-        }
-        true
+        !(any_solo && !l.solo)
     }
 
     #[inline]
@@ -1368,11 +1364,13 @@ impl DspEngine {
                 let mut existing_slots = [usize::MAX; 3];
                 let mut existing_found = 0usize;
                 for (i, v) in self.bowed_voices.iter().enumerate() {
-                    if v.active && v.note == note && self.bowed_voice_layer[i] == layer_idx as u8 {
-                        if existing_found < unison_count {
-                            existing_slots[existing_found] = i;
-                            existing_found += 1;
-                        }
+                    if v.active
+                        && v.note == note
+                        && self.bowed_voice_layer[i] == layer_idx as u8
+                        && existing_found < unison_count
+                    {
+                        existing_slots[existing_found] = i;
+                        existing_found += 1;
                     }
                 }
 

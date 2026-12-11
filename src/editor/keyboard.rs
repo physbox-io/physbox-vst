@@ -557,6 +557,7 @@ fn draw_keyboard_controls(
 }
 
 /// Renders the bottom Live MIDI Telemetry readout + QWERTY/mouse interactive 29-key audition keyboard.
+#[allow(clippy::too_many_arguments)]
 pub fn show_midi_and_keyboard_strip(
     ui: &mut Ui,
     kb_state: &mut MiniKeyboardState,

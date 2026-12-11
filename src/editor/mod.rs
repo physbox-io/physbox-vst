@@ -1421,8 +1421,7 @@ fn draw_three_layer_stack_panel(
         ui.add_space(3.0);
 
         // Render Layers 0, 1, 2
-        for layer_idx in 0..3 {
-            let col = layer_colors[layer_idx];
+        for (layer_idx, &col) in layer_colors.iter().enumerate() {
             let (enabled, muted, solo, name, kind_tag, mut vol_pct, mut pan_pct, mut trans) =
                 if layer_idx == 0 {
                     (
@@ -1774,10 +1773,9 @@ fn draw_hero_play_deck(
         // Layer Focus Pills ([L1] [L2] [L3]) + Articulation / Keyswitch Pill Bar
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-            for li in 0..3 {
+            for (li, &col) in layer_colors.iter().enumerate() {
                 let exists = li == 0 || preset.extra_layers.get(li - 1).is_some();
                 let is_sel = layer_idx == li;
-                let col = layer_colors[li];
                 let btn = egui::Button::new(
                     RichText::new(format!("L{}", li + 1))
                         .font(FontId::new(9.5, FontFamily::Monospace))

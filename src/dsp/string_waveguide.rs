@@ -773,10 +773,10 @@ impl StringWaveguideVoice {
             total_gain += cg;
             count += 1;
         }
-        if total_gain > MAX_TOTAL_BRIDGE_GAIN && total_gain > 0.0 {
+        if total_gain > MAX_TOTAL_BRIDGE_GAIN {
             let scale = MAX_TOTAL_BRIDGE_GAIN / total_gain;
-            for i in 0..count {
-                self.bm_gain[i] *= scale;
+            for g in &mut self.bm_gain[..count] {
+                *g *= scale;
             }
         }
         self.bridge_mode_count = count;

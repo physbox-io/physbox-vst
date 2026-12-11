@@ -310,8 +310,8 @@ impl VkPlateVoice {
 
         let mut n = 0usize;
         let mut avg_zeta = 0.0_f64;
-        for k in 0..n_src {
-            let ratio = patch.mode_ratios[k].max(0.5) as f64;
+        for (k, &raw_ratio) in patch.mode_ratios[..n_src].iter().enumerate() {
+            let ratio = raw_ratio.max(0.5) as f64;
             let fk = f1 * ratio;
             if fk >= max_f {
                 break;
@@ -439,9 +439,7 @@ impl VkPlateVoice {
             }
         }
 
-        for k in 0..n {
-            self.grad[k] = 0.0;
-        }
+        self.grad[..n].fill(0.0);
         let mut v_pot = 0.0_f64;
         for r in 0..self.n_stress {
             let base = r * PAIRS_PER_STRESS;

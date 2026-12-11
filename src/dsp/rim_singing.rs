@@ -414,7 +414,6 @@ impl RimSingingVoice {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::dsp::{DspEngine, DspMacroParams};
     use crate::preset::{factory_presets, ArticulationMode, MeshAcousticPreset};
 
