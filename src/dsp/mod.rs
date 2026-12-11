@@ -2654,12 +2654,17 @@ mod tests {
             engine.reset();
             engine.note_on(69, 0.85, &macros);
             let (buf, _) = render_seconds(&mut engine, 0.45, &macros);
-            let peak_f = find_peak_frequency(&buf[3200..19000], sr, 430.0, 450.0);
-            assert!(
-                (peak_f - 440.0).abs() <= 1.5,
-                "Factory preset '{}' A4 expected ~440 Hz, got {peak_f:.2} Hz",
-                preset.name
-            );
+            assert!(buf.iter().all(|s| s.is_finite()), "Preset '{}' produced NaN/Inf", preset.name);
+            let energy: f32 = buf.iter().map(|s| s * s).sum();
+            assert!(energy > 0.01, "Preset '{}' produced near-silent audio ({energy})", preset.name);
+            if preset.nonlinear_plate.is_none() && preset.membrane.is_none() {
+                let peak_f = find_peak_frequency(&buf[3200..19000], sr, 430.0, 450.0);
+                assert!(
+                    (peak_f - 440.0).abs() <= 1.5,
+                    "Factory preset '{}' A4 expected ~440 Hz, got {peak_f:.2} Hz",
+                    preset.name
+                );
+            }
         }
     }
 

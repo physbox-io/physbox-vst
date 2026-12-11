@@ -152,16 +152,22 @@ fn make_modal_body(
 fn synthesize_ocarina_reflection_ir_b64() -> String {
     let sr = 48_000.0_f32;
     let f0 = 523.25_f32; // C5
-    let period = (sr / f0).round() as usize; // ~92 samples
+    // Center the causal negative-phase cavity reflection to lock concert pitch with labium jet phase
+    let center = (sr / f0) + 1.4;
     let len = 256usize;
     let mut taps = vec![0.0_f32; len];
+    let mut sum = 0.0_f32;
     for n in 0..len {
-        let d1 = n as f32 - (period as f32 * 0.5);
-        let d2 = n as f32 - (period as f32 * 1.0);
-        let pulse1 = -0.26 * (-0.5 * (d1 / 3.8).powi(2)).exp();
-        let pulse2 = -0.58 * (-0.5 * (d2 / 5.5).powi(2)).exp();
-        let decay = (-((n as f32) / 140.0)).exp();
-        taps[n] = ((pulse1 + pulse2) * decay).clamp(-0.95, 0.95);
+        let d = n as f32 - center;
+        let pulse = -(-0.5 * (d / 4.2).powi(2)).exp();
+        taps[n] = pulse;
+        sum += pulse.abs();
+    }
+    if sum > 1e-6 {
+        let scale = 0.94 / sum;
+        for t in &mut taps {
+            *t *= scale;
+        }
     }
     let mut bytes = Vec::with_capacity(len * 4);
     for &t in &taps {
