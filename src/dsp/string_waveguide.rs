@@ -915,7 +915,7 @@ impl StringWaveguideVoice {
         self.pluck_lp_enabled = mode != StringExcitationMode::Bow;
         if self.pluck_lp_enabled {
             let lp_hz = if mode == StringExcitationMode::Hammer {
-                (5500.0 + self.material_brightness * 6500.0).clamp(300.0, (self.sample_rate * 0.44).min(18_000.0))
+                (6800.0 + self.material_brightness * 6200.0).clamp(300.0, (self.sample_rate * 0.44).min(18_000.0))
             } else {
                 (4200.0 + self.material_brightness * 9500.0).clamp(300.0, (self.sample_rate * 0.44).min(18_000.0))
             };
@@ -984,13 +984,13 @@ impl StringWaveguideVoice {
                 let os_rate = self.os_rate;
                 let bright_scale = 0.55 + 0.55 * self.material_brightness;
                 let f_b = if is_hammer {
-                    (os_rate * 0.44).min((pitch * 68.0 * bright_scale).max(16_000.0))
+                    (os_rate * 0.46).min((pitch * 72.0 * bright_scale).max(16_000.0))
                 } else {
                     (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2200.0))
                 };
                 let g_b = (-TAU * f_b / os_rate).exp();
                 let f_n = if is_hammer {
-                    (os_rate * 0.45).min((pitch * 80.0 * bright_scale).max(20_000.0))
+                    (os_rate * 0.46).min((pitch * 84.0 * bright_scale).max(20_000.0))
                 } else {
                     (os_rate * 0.38).min((pitch * 32.0 * bright_scale).max(2000.0))
                 };
@@ -1014,12 +1014,22 @@ impl StringWaveguideVoice {
                 self.vb_minus.set_delay(d_b);
                 self.vn_plus.set_delay(d_n);
                 self.vn_minus.set_delay(d_n);
-                let g_p = (-TAU * (os_rate * 0.36).min((pitch * 28.0 * bright_scale).max(2600.0))
-                    / os_rate)
-                    .exp();
-                let d_p = (os_rate / (init_pitch * (1.0 + self.pluck_detune_ratio))
-                    - g_p / (1.0 - g_p).max(1e-4))
-                .max(6.0);
+                let f_p = if is_hammer {
+                    (os_rate * 0.44).min((pitch * 54.0 * bright_scale).max(12_000.0))
+                } else {
+                    (os_rate * 0.36).min((pitch * 28.0 * bright_scale).max(2600.0))
+                };
+                let g_p = (-TAU * f_p / os_rate).exp();
+                let d_p = if is_hammer {
+                    let w_pol = TAU * init_pitch * (1.0 + self.pluck_detune_ratio) / os_rate;
+                    (os_rate / (init_pitch * (1.0 + self.pluck_detune_ratio))
+                        - onepole_lp_phase_delay(g_p, w_pol))
+                    .max(6.0)
+                } else {
+                    (os_rate / (init_pitch * (1.0 + self.pluck_detune_ratio))
+                        - g_p / (1.0 - g_p).max(1e-4))
+                    .max(6.0)
+                };
                 self.vp_loop.set_delay(d_p);
                 self.last_delay_pitch = init_pitch;
                 self.last_delay_beta = b;
@@ -1040,12 +1050,12 @@ impl StringWaveguideVoice {
                     // pp strikes have long, round contact (warm fundamental), ff strikes compress sharply (bright bite).
                     let p_exp = 2.75;
                     let v0 = (vel * 1.10).clamp(0.14, 2.6);
-                    let reg_curve = (pitch.max(55.0) / 261.63).powf(0.28);
-                    let target_tau = ((0.21 / felt_hardness)
+                    let reg_curve = (pitch.max(55.0) / 261.63).powf(0.22);
+                    let target_tau = ((0.155 / felt_hardness)
                         * period_sec
                         * reg_curve
                         * (0.68 / v0).powf(0.44))
-                    .clamp(0.00028, 0.0040);
+                    .clamp(0.00016, 0.0036);
                     let k_felt = m_hammer * (3.1 / target_tau).powf(p_exp + 1.0) * v0.powf(1.0 - p_exp);
 
                     self.hammer_active = true;
@@ -1233,13 +1243,13 @@ impl StringWaveguideVoice {
         let bright_scale = 0.55 + 0.55 * self.material_brightness;
 
         let f_bridge_lp = if is_hammer {
-            (os_rate * 0.44).min((self.smooth_pitch_hz * 68.0 * bright_scale).max(16_000.0))
+            (os_rate * 0.46).min((self.smooth_pitch_hz * 72.0 * bright_scale).max(16_000.0))
         } else {
             (os_rate * 0.38).min((self.smooth_pitch_hz * 32.0 * bright_scale).max(2200.0))
         };
         let g_bridge_lp = (-TAU * f_bridge_lp / os_rate).exp();
         let f_nut_lp = if is_hammer {
-            (os_rate * 0.45).min((self.smooth_pitch_hz * 80.0 * bright_scale).max(20_000.0))
+            (os_rate * 0.46).min((self.smooth_pitch_hz * 84.0 * bright_scale).max(20_000.0))
         } else {
             (os_rate * 0.38)
                 .min((self.smooth_pitch_hz * if is_stopped { 24.0 } else { 38.0 } * bright_scale).max(2000.0))
@@ -1269,7 +1279,7 @@ impl StringWaveguideVoice {
                 let sp = 0.008 + 0.014 * self.bridge_coupling;
                 let cp = (1.0 - sp * sp).sqrt();
                 let gp = (-TAU
-                    * (os_rate * 0.42).min((self.smooth_pitch_hz * 50.0 * bright_scale).max(12_000.0))
+                    * (os_rate * 0.44).min((self.smooth_pitch_hz * 54.0 * bright_scale).max(12_000.0))
                     / os_rate)
                     .exp();
                 (rb, rn, sp, cp, rp, gp)
@@ -1404,9 +1414,16 @@ impl StringWaveguideVoice {
                     } else {
                         1.0013
                     };
-                    let d_p = (os_rate / (eff_pitch * pol_detune)
-                        - g_pol_lp / (1.0 - g_pol_lp).max(1e-4))
-                    .max(6.0);
+                    let d_p = if is_hammer {
+                        let w_pol = w0 * pol_detune;
+                        (os_rate / (eff_pitch * pol_detune)
+                            - onepole_lp_phase_delay(g_pol_lp, w_pol))
+                        .max(6.0)
+                    } else {
+                        (os_rate / (eff_pitch * pol_detune)
+                            - g_pol_lp / (1.0 - g_pol_lp).max(1e-4))
+                        .max(6.0)
+                    };
                     self.vp_loop.set_delay(d_p);
                 }
             }
@@ -1443,6 +1460,12 @@ impl StringWaveguideVoice {
                 let yc = if y.abs() < 1e-24 { 0.0 } else { y };
                 self.bm_y1[m] = yc;
                 v_bridge_modal += yc;
+            }
+
+            // Heavy cast-iron-framed piano bridges have ~4-5x lower driving-point mobility than thin violin/guitar bridges;
+            // scaling `v_bridge_modal` by 0.22 in HAMMER mode prevents high-Z0 bass strings (C3/E3) from draining in 80 ms!
+            if is_hammer {
+                v_bridge_modal *= 0.22;
             }
 
             // Shared sympathetic bridge velocity bus (per-sample 2x-OS accumulator, zero stale slots!)
@@ -1678,7 +1701,7 @@ impl StringWaveguideVoice {
         if self.has_body_ir {
             // Exact `modalAudioWorklet.ts` lines 2518-2519 dry/wet soundboard radiation balance!
             let (dry_g, send_g) = match self.mode {
-                StringExcitationMode::Hammer => (0.22_f32, 1.38_f32),
+                StringExcitationMode::Hammer => (0.28_f32, 1.08_f32),
                 StringExcitationMode::Pluck => (0.35_f32, 1.55_f32),
                 StringExcitationMode::Bow => (0.26_f32, 1.35_f32),
             };

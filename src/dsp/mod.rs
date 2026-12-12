@@ -1472,7 +1472,7 @@ impl DspEngine {
                 } else {
                     [1.0, 1.0, 1.0]
                 };
-                let gain_scale = if use_trichord { 0.58_f32 } else { 1.0_f32 };
+                let gain_scale = if use_trichord { 0.52_f32 } else { 1.0_f32 };
 
                 // Collect existing slots for same (note, layer) first for seamless re-strike!
                 let mut existing_slots = [usize::MAX; 3];
