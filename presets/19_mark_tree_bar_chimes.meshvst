@@ -1,0 +1,638 @@
+{
+  "version": 3,
+  "meta": {
+    "schema": "meshvst/v3",
+    "exported_at": "2026-12-12T01:19:18.584Z",
+    "exporter": "physbox-mesh",
+    "scene_name": "Silver Chime #11 (159 mm)",
+    "node_count": 24,
+    "solver_features": [
+      "legendre_rayleigh_ritz",
+      "physics_gesture_timeline"
+    ]
+  },
+  "id": "silver_chime_11_159_mm",
+  "name": "Mark Tree (Bar Chimes)",
+  "category": "Mallet / Chime",
+  "description": "Soft metal (Aluminium / Brass) tube resonator (f0 = 1595.03 Hz, overtone ratio 2.743x, 4 modes) exported from Mesh 3D modal solver.",
+  "source_mesh_node": "mark_chime_11",
+  "preview_png_base64": null,
+  "instrument_kind": "modal_percussion",
+  "wind": null,
+  "bowed": null,
+  "modal": {
+    "fundamental_hz": 1595.03,
+    "overtone_ratio": 2.743,
+    "regime": "tube",
+    "material": {
+      "label": "Soft metal (Aluminium / Brass)",
+      "density": 2700,
+      "modulus_gpa": 69,
+      "quality_q": 780,
+      "brightness": 0.82
+    },
+    "contact_duration_sec": 0.00038,
+    "is_pluck": false,
+    "inharmonicity_b": 0,
+    "pluck_pos": 0.5,
+    "strike_xi": 0,
+    "radiating_width_m": 0.009,
+    "mass_kg": 0.0274,
+    "raw_freqs_hz": [
+      1595.03,
+      4375.75,
+      8515.7,
+      13941.79
+    ],
+    "raw_base_gains": [
+      1,
+      0.58,
+      0.32,
+      0.16
+    ],
+    "mode_vectors": [
+      [
+        0.00017,
+        0,
+        1.11402,
+        0,
+        -0.12563,
+        0,
+        0.01167,
+        0,
+        -0.00024,
+        0,
+        0.00001,
+        0
+      ],
+      [
+        0,
+        0.00107,
+        0,
+        1.2932,
+        0,
+        -0.34215,
+        0,
+        0.05071,
+        0,
+        -0.00295,
+        0,
+        0.00012
+      ],
+      [
+        0.0004,
+        0,
+        0.09271,
+        0,
+        1.39998,
+        0,
+        -0.61149,
+        0,
+        0.13013,
+        0,
+        -0.01173,
+        0
+      ],
+      [
+        0,
+        0.00174,
+        0,
+        0.25887,
+        0,
+        1.41326,
+        0,
+        -0.89785,
+        0,
+        0.25629,
+        0,
+        -0.03231
+      ]
+    ],
+    "modes": [
+      {
+        "freq_hz": 1595.03,
+        "gain": 0.753,
+        "decay_sec": 1.0756
+      },
+      {
+        "freq_hz": 4375.75,
+        "gain": 0.096,
+        "decay_sec": 0.1376
+      },
+      {
+        "freq_hz": 8515.7,
+        "gain": 0.027,
+        "decay_sec": 0.024
+      },
+      {
+        "freq_hz": 13941.79,
+        "gain": 0.009,
+        "decay_sec": 0.016
+      }
+    ],
+    "soundbox": null
+  },
+  "string": null,
+  "membrane": null,
+  "nonlinear_plate": null,
+  "string_bank": [],
+  "bridge_admittance": null,
+  "body_ir": null,
+  "voicing": {
+    "soundboard_wet_mix": 0,
+    "inharmonicity_scale": 1
+  },
+  "default_articulation": "chime_run_up",
+  "keyswitches": [
+    {
+      "midi_note": 24,
+      "mode": "chime_run_up"
+    },
+    {
+      "midi_note": 25,
+      "mode": "chime_run_down"
+    },
+    {
+      "midi_note": 26,
+      "mode": "perc_mallet"
+    },
+    {
+      "midi_note": 27,
+      "mode": "perc_choke",
+      "momentary": true
+    }
+  ],
+  "performance": {
+    "gestures": [
+      {
+        "id": "run_up",
+        "label": "Run Up (Starfall)",
+        "articulation": "chime_run_up",
+        "duration_sec": 0.903,
+        "events": [
+          {
+            "time_sec": 0,
+            "semitone_offset": 0,
+            "velocity": 0.749,
+            "pan": -0.65,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.0633,
+            "semitone_offset": 0.972,
+            "velocity": 0.8,
+            "pan": -0.588,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.1151,
+            "semitone_offset": 1.972,
+            "velocity": 0.836,
+            "pan": -0.526,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.1608,
+            "semitone_offset": 2.999,
+            "velocity": 0.863,
+            "pan": -0.464,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.2027,
+            "semitone_offset": 4.06,
+            "velocity": 0.885,
+            "pan": -0.402,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.2316,
+            "semitone_offset": 1.972,
+            "velocity": 0.192,
+            "pan": -0.526,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.2421,
+            "semitone_offset": 5.154,
+            "velocity": 0.902,
+            "pan": -0.34,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.2796,
+            "semitone_offset": 6.281,
+            "velocity": 0.915,
+            "pan": -0.279,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.3159,
+            "semitone_offset": 7.453,
+            "velocity": 0.925,
+            "pan": -0.217,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.3266,
+            "semitone_offset": 4.06,
+            "velocity": 0.207,
+            "pan": -0.402,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.3513,
+            "semitone_offset": 8.658,
+            "velocity": 0.933,
+            "pan": -0.155,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.386,
+            "semitone_offset": 9.911,
+            "velocity": 0.937,
+            "pan": -0.093,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4055,
+            "semitone_offset": 6.281,
+            "velocity": 0.216,
+            "pan": -0.279,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.4204,
+            "semitone_offset": 11.21,
+            "velocity": 0.94,
+            "pan": -0.031,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4547,
+            "semitone_offset": 12.556,
+            "velocity": 0.94,
+            "pan": 0.031,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4767,
+            "semitone_offset": 8.658,
+            "velocity": 0.222,
+            "pan": -0.155,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.4891,
+            "semitone_offset": 13.96,
+            "velocity": 0.937,
+            "pan": 0.093,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.5239,
+            "semitone_offset": 15.424,
+            "velocity": 0.933,
+            "pan": 0.155,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.5442,
+            "semitone_offset": 11.21,
+            "velocity": 0.225,
+            "pan": -0.031,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.5592,
+            "semitone_offset": 16.946,
+            "velocity": 0.925,
+            "pan": 0.217,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.5955,
+            "semitone_offset": 18.55,
+            "velocity": 0.915,
+            "pan": 0.279,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.6101,
+            "semitone_offset": 13.96,
+            "velocity": 0.226,
+            "pan": 0.093,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.6331,
+            "semitone_offset": 20.219,
+            "velocity": 0.902,
+            "pan": 0.34,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.6724,
+            "semitone_offset": 21.979,
+            "velocity": 0.885,
+            "pan": 0.402,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.6764,
+            "semitone_offset": 16.946,
+            "velocity": 0.224,
+            "pan": 0.217,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.7144,
+            "semitone_offset": 23.832,
+            "velocity": 0.863,
+            "pan": 0.464,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.7451,
+            "semitone_offset": 20.219,
+            "velocity": 0.22,
+            "pan": 0.34,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.7601,
+            "semitone_offset": 25.783,
+            "velocity": 0.836,
+            "pan": 0.526,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.8118,
+            "semitone_offset": 27.856,
+            "velocity": 0.8,
+            "pan": 0.588,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.8188,
+            "semitone_offset": 23.832,
+            "velocity": 0.212,
+            "pan": 0.464,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.8752,
+            "semitone_offset": 30.061,
+            "velocity": 0.749,
+            "pan": 0.65,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.9032,
+            "semitone_offset": 27.856,
+            "velocity": 0.201,
+            "pan": 0.588,
+            "is_secondary": true
+          }
+        ]
+      },
+      {
+        "id": "run_down",
+        "label": "Run Down",
+        "articulation": "chime_run_down",
+        "duration_sec": 0.991,
+        "events": [
+          {
+            "time_sec": 0,
+            "semitone_offset": 0,
+            "velocity": 0.749,
+            "pan": 0.65,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.0686,
+            "semitone_offset": -2.205,
+            "velocity": 0.8,
+            "pan": 0.588,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.1247,
+            "semitone_offset": -4.278,
+            "velocity": 0.836,
+            "pan": 0.526,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.1742,
+            "semitone_offset": -6.229,
+            "velocity": 0.863,
+            "pan": 0.464,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.21,
+            "semitone_offset": -4.278,
+            "velocity": 0.192,
+            "pan": 0.526,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.2196,
+            "semitone_offset": -8.082,
+            "velocity": 0.885,
+            "pan": 0.402,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.2623,
+            "semitone_offset": -9.842,
+            "velocity": 0.902,
+            "pan": 0.34,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.303,
+            "semitone_offset": -11.511,
+            "velocity": 0.915,
+            "pan": 0.279,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.319,
+            "semitone_offset": -8.082,
+            "velocity": 0.207,
+            "pan": 0.402,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.3422,
+            "semitone_offset": -13.114,
+            "velocity": 0.925,
+            "pan": 0.217,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.3805,
+            "semitone_offset": -14.637,
+            "velocity": 0.933,
+            "pan": 0.155,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4103,
+            "semitone_offset": -11.511,
+            "velocity": 0.216,
+            "pan": 0.279,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.4182,
+            "semitone_offset": -16.101,
+            "velocity": 0.937,
+            "pan": 0.093,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4555,
+            "semitone_offset": -17.505,
+            "velocity": 0.94,
+            "pan": 0.031,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4926,
+            "semitone_offset": -18.851,
+            "velocity": 0.94,
+            "pan": -0.031,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.4933,
+            "semitone_offset": -14.637,
+            "velocity": 0.222,
+            "pan": 0.155,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.5299,
+            "semitone_offset": -20.15,
+            "velocity": 0.937,
+            "pan": -0.093,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.5675,
+            "semitone_offset": -21.403,
+            "velocity": 0.933,
+            "pan": -0.155,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.5722,
+            "semitone_offset": -17.505,
+            "velocity": 0.225,
+            "pan": 0.031,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.6059,
+            "semitone_offset": -22.608,
+            "velocity": 0.925,
+            "pan": -0.217,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.6451,
+            "semitone_offset": -23.78,
+            "velocity": 0.915,
+            "pan": -0.279,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.6494,
+            "semitone_offset": -20.15,
+            "velocity": 0.226,
+            "pan": -0.093,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.6858,
+            "semitone_offset": -24.906,
+            "velocity": 0.902,
+            "pan": -0.34,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.727,
+            "semitone_offset": -22.608,
+            "velocity": 0.224,
+            "pan": -0.217,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.7285,
+            "semitone_offset": -26.001,
+            "velocity": 0.885,
+            "pan": -0.402,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.7739,
+            "semitone_offset": -27.062,
+            "velocity": 0.863,
+            "pan": -0.464,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.8072,
+            "semitone_offset": -24.906,
+            "velocity": 0.22,
+            "pan": -0.34,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.8234,
+            "semitone_offset": -28.089,
+            "velocity": 0.836,
+            "pan": -0.526,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.8795,
+            "semitone_offset": -29.089,
+            "velocity": 0.8,
+            "pan": -0.588,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.8931,
+            "semitone_offset": -27.062,
+            "velocity": 0.212,
+            "pan": -0.464,
+            "is_secondary": true
+          },
+          {
+            "time_sec": 0.9481,
+            "semitone_offset": -30.061,
+            "velocity": 0.749,
+            "pan": -0.65,
+            "is_secondary": false
+          },
+          {
+            "time_sec": 0.9905,
+            "semitone_offset": -29.089,
+            "velocity": 0.201,
+            "pan": -0.588,
+            "is_secondary": true
+          }
+        ]
+      }
+    ],
+    "sequencer": null
+  },
+  "tags": [
+    "percussion",
+    "modal"
+  ]
+}

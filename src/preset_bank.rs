@@ -141,6 +141,7 @@ pub fn build_v3_showcase_presets(base_presets: &[MeshAcousticPreset]) -> Vec<Mes
             voicing: None,
             default_articulation: Some(ArticulationMode::Bow),
             keyswitches: Vec::new(),
+            performance: None,
             tags: vec!["surreal".into(), "impossible".into(), "glass".into(), "sub".into(), "sci-fi".into()],
             layer1_enabled: true,
             layer1_muted: false,

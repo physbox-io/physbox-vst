@@ -25,6 +25,7 @@ pub mod fx_view;
 pub mod image_cache;
 pub mod keyboard;
 pub mod knobs;
+pub mod seq_view;
 pub mod theme;
 
 use std::sync::atomic::Ordering;
@@ -562,6 +563,7 @@ pub trait HostBar {
 pub enum EditorViewMode {
     #[default]
     Play,
+    Seq,
     Fx,
     Lab,
 }
@@ -799,6 +801,38 @@ impl EditorGuiState {
                 });
         }
 
+        // Guaranteed-height bottom Play Control Deck pinned directly above the keyboard in PLAY mode
+        // so rotary knobs, labels, and typeable DragValues can NEVER be clipped by the keyboard!
+        if self.view_mode == EditorViewMode::Play {
+            let macro_mode = self
+                .cached_ui
+                .as_ref()
+                .map(|m| m.macro_mode)
+                .unwrap_or(MacroUiMode::WindBore);
+            egui::TopBottomPanel::bottom("mesh_play_deck_panel")
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                    left: 16,
+                    right: 16,
+                    top: 4,
+                    bottom: if self.show_keyboard { 4 } else { 10 },
+                }))
+                .show_inside(ui, |ui| {
+                    draw_hero_play_deck(
+                        ui,
+                        &self.params,
+                        &self.shared,
+                        setter,
+                        &mut self.selected_layer,
+                        macro_mode,
+                        active_accent,
+                        live_energy,
+                        knob_cap_tex,
+                        glow_tex,
+                        neon_frame_tex,
+                    );
+                });
+        }
+
         // Toggleable Left-Side Searchable & Categorized Preset Bank Drawer
         if self.show_bank_drawer {
             egui::SidePanel::left("mesh_preset_bank_panel")
@@ -831,7 +865,7 @@ impl EditorGuiState {
                 bottom: if self.show_keyboard { 10 } else { 14 },
             }))
             .show_inside(ui, |ui| {
-                let middle_h = (ui.available_height() - 4.0).max(340.0);
+                let middle_h = (ui.available_height() - 2.0).max(180.0);
                 match self.view_mode {
                     EditorViewMode::Play => {
                         self.show_play_front_face(
@@ -848,6 +882,14 @@ impl EditorGuiState {
                             glow_tex,
                             neon_frame_tex,
                             middle_h,
+                        );
+                    }
+                    EditorViewMode::Seq => {
+                        seq_view::show_sequencer_view(
+                            ui,
+                            &self.shared,
+                            active_accent,
+                            neon_frame_tex,
                         );
                     }
                     EditorViewMode::Fx => {
@@ -880,96 +922,67 @@ impl EditorGuiState {
         &mut self,
         ui: &mut Ui,
         ctx: &egui::Context,
-        setter: &ParamSetter<'_>,
+        _setter: &ParamSetter<'_>,
         rev: u64,
         preview_png_base64: Option<&str>,
         accent: InstrumentAccent,
         live_energy: f32,
         active_voices: u32,
         time_sec: f64,
-        knob_cap_tex: Option<TextureId>,
+        _knob_cap_tex: Option<TextureId>,
         glow_tex: Option<TextureId>,
         neon_frame_tex: Option<TextureId>,
         middle_h: f32,
     ) {
-        let deck_h = 162.0_f32;
-        let stage_h = (middle_h - deck_h - 14.0).clamp(175.0, 228.0);
+        // Fill 100% of the CentralPanel height flush top-to-bottom (zero dead blank void!)
+        let stage_h = middle_h.clamp(190.0, 340.0);
         let full_w = ui.available_width().max(540.0);
-        let stack_w = (full_w * 0.44).clamp(320.0, 445.0);
+        let stack_w = (full_w * 0.43).clamp(320.0, 445.0);
         let hero_w = (full_w - stack_w - 12.0).max(260.0);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    // 1. Side-by-side Hero 3D Instrument Glass Bay + 3-Layer Stack Mixer
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(hero_w, stage_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                if let Some(ref model) = self.cached_ui {
-                                    let tel = build_viewport_telemetry(model);
-                                    show_hero_instrument_stage(
-                                        ui,
-                                        ctx,
-                                        &mut self.texture_cache,
-                                        rev,
-                                        preview_png_base64,
-                                        &tel,
-                                        accent,
-                                        glow_tex,
-                                        neon_frame_tex,
-                                        live_energy,
-                                        active_voices,
-                                        time_sec,
-                                        stage_h,
-                                    );
-                                }
-                            },
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(hero_w, stage_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    if let Some(ref model) = self.cached_ui {
+                        let tel = build_viewport_telemetry(model);
+                        show_hero_instrument_stage(
+                            ui,
+                            ctx,
+                            &mut self.texture_cache,
+                            rev,
+                            preview_png_base64,
+                            &tel,
+                            accent,
+                            glow_tex,
+                            neon_frame_tex,
+                            live_energy,
+                            active_voices,
+                            time_sec,
+                            stage_h,
                         );
+                    }
+                },
+            );
 
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(stack_w, stage_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                draw_three_layer_stack_panel(
-                                    ui,
-                                    &self.shared,
-                                    &mut self.selected_layer,
-                                    accent,
-                                    neon_frame_tex,
-                                    stack_w,
-                                    stage_h,
-                                );
-                            },
-                        );
-                    });
-
-                    ui.add_space(10.0);
-
-                    // 2. Articulation / Keyswitch Bar + Tactile Hardware Hero Control Deck
-                    let macro_mode = self
-                        .cached_ui
-                        .as_ref()
-                        .map(|m| m.macro_mode)
-                        .unwrap_or(MacroUiMode::WindBore);
-                    draw_hero_play_deck(
+            ui.allocate_ui_with_layout(
+                Vec2::new(stack_w, stage_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    draw_three_layer_stack_panel(
                         ui,
-                        &self.params,
                         &self.shared,
-                        setter,
                         &mut self.selected_layer,
-                        macro_mode,
                         accent,
-                        live_energy,
-                        knob_cap_tex,
-                        glow_tex,
                         neon_frame_tex,
+                        stack_w,
+                        stage_h,
                     );
-                });
-            });
+                },
+            );
+        });
     }
 
     /// Full-width Lab View: large draggable Acoustics Plot on top, full-width Editable Physics bar
@@ -1338,32 +1351,38 @@ fn draw_top_header_bar(
                     state.show_keyboard = !state.show_keyboard;
                 }
 
+                let seq_active = state.shared.sequencer_config().enabled;
+                let seq_lbl = if seq_active { "● SEQ" } else { "SEQ" };
                 for (mode, lbl, col) in [
                     (EditorViewMode::Lab, "LAB", accent.secondary),
                     (EditorViewMode::Fx, "FX", ACCENT_VIOLET),
+                    (EditorViewMode::Seq, seq_lbl, ACCENT_AMBER),
                     (EditorViewMode::Play, "PLAY", accent.primary),
                 ] {
                     let is_sel = state.view_mode == mode;
+                    let highlight = is_sel || (mode == EditorViewMode::Seq && seq_active);
                     let tab_btn = egui::Button::new(
                         RichText::new(lbl)
                             .font(FontId::new(10.0, FontFamily::Monospace))
                             .strong()
-                            .color(if is_sel { col } else { TEXT_SECONDARY }),
+                            .color(if highlight { col } else { TEXT_SECONDARY }),
                     )
                     .fill(if is_sel {
                         with_alpha(col, 32)
+                    } else if mode == EditorViewMode::Seq && seq_active {
+                        with_alpha(col, 18)
                     } else {
                         Color32::from_rgba_unmultiplied(24, 24, 28, 215)
                     })
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        if is_sel {
+                        if highlight {
                             with_alpha(col, 165)
                         } else {
                             Color32::from_rgb(56, 56, 62)
                         },
                     ))
-                    .min_size(Vec2::new(42.0, 24.0));
+                    .min_size(Vec2::new(44.0, 24.0));
                     if ui.add(tab_btn).clicked() {
                         state.view_mode = mode;
                     }
@@ -1395,16 +1414,19 @@ fn draw_three_layer_stack_panel(
     let factories = factory_presets();
     let layer_colors = [ACCENT_CYAN, ACCENT_AMBER, ACCENT_ROSE];
 
-    let inner_w = (panel_w - 18.0).max(260.0);
-    let card_resp = studio_card().show(ui, |ui| {
+    let inner_w = (panel_w - 16.0).max(260.0);
+    let card_resp = studio_card()
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_min_width(inner_w);
         ui.set_max_width(inner_w);
-        ui.set_min_height((panel_h - 18.0).max(150.0));
+        ui.set_min_height((panel_h - 14.0).max(150.0));
 
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("3-LAYER STACK")
-                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .font(FontId::new(10.5, FontFamily::Monospace))
                     .strong()
                     .color(TEXT_SECONDARY),
             );
@@ -1418,7 +1440,7 @@ fn draw_three_layer_stack_panel(
                 );
             });
         });
-        ui.add_space(3.0);
+        ui.add_space(2.0);
 
         // Render Layers 0, 1, 2
         for (layer_idx, &col) in layer_colors.iter().enumerate() {
@@ -1461,26 +1483,30 @@ fn draw_three_layer_stack_panel(
             let is_selected = *selected_layer == layer_idx;
             let row_frame = egui::Frame::NONE
                 .fill(if is_selected {
-                    with_alpha(col, 24)
+                    Color32::from_rgb(27, 31, 40)
                 } else if enabled {
-                    Color32::from_rgba_unmultiplied(18, 22, 28, 225)
+                    Color32::from_rgb(20, 23, 30)
                 } else {
-                    Color32::from_rgba_unmultiplied(14, 16, 20, 160)
+                    Color32::from_rgb(15, 17, 22)
                 })
                 .stroke(egui::Stroke::new(
-                    if is_selected { 1.6_f32 } else { 1.0_f32 },
+                    1.0_f32,
                     if is_selected {
-                        col
-                    } else if enabled {
-                        with_alpha(col, 100)
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
                     } else {
-                        Color32::from_rgb(42, 44, 52)
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                     },
                 ))
                 .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(7, 4));
+                .inner_margin(egui::Margin {
+                    left: 9,
+                    right: 6,
+                    top: 3,
+                    bottom: 3,
+                });
 
-            row_frame.show(ui, |ui| {
+            let row_resp = row_frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.set_min_width((inner_w - 18.0).max(220.0));
                 ui.vertical(|ui| {
                     // Top sub-row: Power LED + Layer # + Preset Picker + Engine Badge
@@ -1572,7 +1598,7 @@ fn draw_three_layer_stack_panel(
 
                     // Bottom sub-row: Vol % + Pan + Transpose + M / S (disabled when layer slot is empty)
                     let has_layer = layer_idx == 0 || preset.extra_layers.get(layer_idx - 1).is_some();
-                    ui.add_space(3.0);
+                    ui.add_space(1.0);
                     ui.add_enabled_ui(has_layer, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -1685,7 +1711,24 @@ fn draw_three_layer_stack_panel(
                     });
                 });
             });
-            ui.add_space(3.0);
+            // Crisp 3px left accent rail (modern restrained color hierarchy!)
+            let r = row_resp.response.rect;
+            let rail = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 1.0, r.top() + 3.0),
+                egui::pos2(r.left() + 4.0, r.bottom() - 3.0),
+            );
+            ui.painter().rect_filled(
+                rail,
+                egui::CornerRadius::same(2),
+                if is_selected {
+                    col
+                } else if enabled {
+                    with_alpha(col, 130)
+                } else {
+                    Color32::from_rgb(48, 52, 62)
+                },
+            );
+            ui.add_space(2.0);
         }
     });
     paint_neon_frame_9slice(
@@ -2033,15 +2076,17 @@ fn draw_hero_play_deck(
         }
 
         let avail_w = ui.available_width().max(480.0);
-        let hero_d = if avail_w < 680.0 { 46.0_f32 } else { 54.0_f32 };
-        let trim_d = if avail_w < 680.0 { 38.0_f32 } else { 42.0_f32 };
-        let hero_w = hero_d + 34.0;
+        let hero_d = if avail_w < 680.0 { 42.0_f32 } else { 46.0_f32 };
+        let trim_d = if avail_w < 680.0 { 36.0_f32 } else { 40.0_f32 };
+        let hero_w = hero_d + 32.0;
         let trim_w = trim_d + 22.0;
         let content_w = 4.0 * hero_w + 3.0 * trim_w + 2.0; // 4 hero + 3 trim + divider
-        let gap = ((avail_w - content_w - 16.0) / 7.0).clamp(4.0, 32.0);
+        let gap = ((avail_w - content_w - 16.0) / 7.0).clamp(4.0, 30.0);
         let total_row_w = content_w + 7.0 * gap;
         let side_pad = ((avail_w - total_row_w) * 0.5).max(4.0);
 
+        // Cohesive restrained palette: primary 4 knobs in focused layer accent, 3 trim knobs in muted slate-accent
+        let trim_col = theme::lerp_color(layer_accent, Color32::from_rgb(180, 190, 208), 0.42);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(side_pad);
@@ -2052,7 +2097,7 @@ fn draw_hero_play_deck(
                     &params.breath_drive,
                     setter,
                     labels.breath_drive,
-                    accent.primary,
+                    layer_accent,
                 )
                 .with_diameter(hero_d)
                 .with_cap_texture(knob_cap_tex)
@@ -2066,7 +2111,7 @@ fn draw_hero_play_deck(
                     &params.embouchure_brightness,
                     setter,
                     labels.embouchure_brightness,
-                    accent.secondary,
+                    layer_accent,
                 )
                 .with_diameter(hero_d)
                 .with_cap_texture(knob_cap_tex)
@@ -2080,7 +2125,7 @@ fn draw_hero_play_deck(
                     &params.bell_damping,
                     setter,
                     labels.bell_damping,
-                    accent.primary,
+                    layer_accent,
                 )
                 .with_diameter(hero_d)
                 .with_cap_texture(knob_cap_tex)
@@ -2094,7 +2139,7 @@ fn draw_hero_play_deck(
                     &params.reverb_mix,
                     setter,
                     labels.reverb_mix,
-                    ACCENT_VIOLET,
+                    layer_accent,
                 )
                 .with_diameter(hero_d)
                 .with_cap_texture(knob_cap_tex)
@@ -2104,13 +2149,13 @@ fn draw_hero_play_deck(
             );
 
             // Subtle etched vertical hardware divider before Release + Output Trim
-            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 88.0), egui::Sense::hover());
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(2.0, 76.0), egui::Sense::hover());
             ui.painter().line_segment(
                 [
                     Pos2::new(div_rect.center().x, div_rect.top() + 8.0),
                     Pos2::new(div_rect.center().x, div_rect.bottom() - 8.0),
                 ],
-                egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 72, 80, 125)),
+                egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
             );
 
             ui.add(
@@ -2118,7 +2163,7 @@ fn draw_hero_play_deck(
                     &params.vibrato_depth,
                     setter,
                     labels.vibrato_depth,
-                    ACCENT_CYAN,
+                    trim_col,
                 )
                 .with_diameter(trim_d)
                 .with_cap_texture(knob_cap_tex)
@@ -2132,7 +2177,7 @@ fn draw_hero_play_deck(
                     &params.release_ms,
                     setter,
                     labels.release_ms,
-                    accent.secondary,
+                    trim_col,
                 )
                 .with_diameter(trim_d)
                 .with_cap_texture(knob_cap_tex)
@@ -3238,6 +3283,7 @@ mod tests {
             voicing: None,
             default_articulation: None,
             keyswitches: Vec::new(),
+            performance: None,
             tags: Vec::new(),
             layer1_enabled: true,
             layer1_muted: false,

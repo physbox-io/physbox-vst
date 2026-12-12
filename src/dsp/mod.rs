@@ -34,6 +34,7 @@ pub mod bowed;
 pub mod convolver;
 pub mod coupled_drum;
 pub mod fx;
+pub mod gesture;
 pub mod modal;
 pub mod reverb;
 pub mod rim_singing;
@@ -45,6 +46,10 @@ pub use self::bowed::{BowedRegime, BowedStringPatch, MAX_BOWED_HARMONICS};
 pub use self::convolver::{BodyConvolver, BodyIrPatch, MAX_BODY_IR_TAPS};
 pub use self::coupled_drum::{CoupledDrumPatch, CoupledDrumVoice};
 pub use self::fx::{DistortionMode, FxRackParams, GlobalFxRack, ShimmerInterval};
+pub use self::gesture::{
+    GestureEvent, GestureScheduler, GestureTrack, PerformancePatch, ScheduledTrigger, SeqStep,
+    SeqSubdivision, SequencerConfig, MAX_GESTURES, MAX_GESTURE_EVENTS, SEQ_STEPS,
+};
 pub use self::string_waveguide::{
     BridgeModeSpec, SharedBridgeBus, StringCourseSpec, StringExcitationMode, StringWaveguidePatch,
     StringWaveguideVoice, MAX_BRIDGE_MODES, MAX_STRING_COURSES,
@@ -231,6 +236,7 @@ pub struct ActiveDspPatch {
     pub default_articulation: ArticulationMode,
     pub keyswitches: [Option<KeyswitchEntry>; MAX_KEYSWITCHES],
     pub keyswitch_count: usize,
+    pub performance: PerformancePatch,
 }
 
 impl Default for ActiveDspPatch {
@@ -282,6 +288,7 @@ impl ActiveDspPatch {
             default_articulation: default_art,
             keyswitches: ks_arr,
             keyswitch_count: ks_count,
+            performance: PerformancePatch::default(),
         }
     }
 
@@ -750,6 +757,7 @@ pub struct DspTelemetry {
     pub peak_r: f32,
     pub active_articulation: ArticulationMode,
     pub comp_gr_db: f32,
+    pub sequencer_playhead: i8,
 }
 
 impl Default for DspTelemetry {
@@ -765,6 +773,7 @@ impl Default for DspTelemetry {
             peak_r: 0.0,
             active_articulation: ArticulationMode::Bow,
             comp_gr_db: 0.0,
+            sequencer_playhead: -1,
         }
     }
 }
@@ -826,6 +835,9 @@ pub struct DspEngine {
     last_peak_l: f32,
     last_peak_r: f32,
     mech_click: MechClickSynth,
+    gesture_scheduler: GestureScheduler,
+    sequencer_cfg: SequencerConfig,
+    host_bpm: Option<f64>,
 }
 
 impl Default for DspEngine {
@@ -894,6 +906,9 @@ impl DspEngine {
             last_peak_l: 0.0,
             last_peak_r: 0.0,
             mech_click: MechClickSynth::new(),
+            gesture_scheduler: GestureScheduler::new(),
+            sequencer_cfg: SequencerConfig::default(),
+            host_bpm: None,
         }
     }
 
@@ -976,8 +991,31 @@ impl DspEngine {
             conv.reset();
         }
         self.fx_rack.reset();
+        self.gesture_scheduler.reset();
         self.choke_held = false;
         self.reset_controllers();
+    }
+
+    /// Updates the live 16-step groove sequencer configuration (zero audio-thread allocations).
+    pub fn set_sequencer_config(&mut self, mut cfg: SequencerConfig) {
+        cfg.clamp_in_place();
+        self.sequencer_cfg = cfg;
+    }
+
+    /// Supplies the DAW host transport tempo in BPM (used when `sequencer_cfg.tempo_sync` is true).
+    #[inline]
+    pub fn set_host_bpm(&mut self, bpm: Option<f64>) {
+        self.host_bpm = bpm.filter(|b| b.is_finite() && *b >= 30.0 && *b <= 300.0);
+    }
+
+    #[inline]
+    fn effective_bpm(&self) -> f64 {
+        if self.sequencer_cfg.tempo_sync {
+            if let Some(hb) = self.host_bpm {
+                return hb;
+            }
+        }
+        self.sequencer_cfg.bpm as f64
     }
 
     /// Sets the active physical articulation / excitation mode (without cutting ringing tails).
@@ -1012,13 +1050,16 @@ impl DspEngine {
     /// Smoothly releases voices of any layer whose instrument family changed and crossfades `BodyConvolver`s.
     pub fn set_patch(&mut self, next_patch: ActiveDspPatch) {
         let prev_kind = self.patch.kind;
+        let prev_default_art = self.patch.default_articulation;
         let prev_layer_kinds = [
             (self.patch.layers[0].kind, self.patch.layers[0].use_vk_plate, self.patch.layers[0].use_coupled_drum, self.patch.layers[0].use_rim_singing),
             (self.patch.layers[1].kind, self.patch.layers[1].use_vk_plate, self.patch.layers[1].use_coupled_drum, self.patch.layers[1].use_rim_singing),
             (self.patch.layers[2].kind, self.patch.layers[2].use_vk_plate, self.patch.layers[2].use_coupled_drum, self.patch.layers[2].use_rim_singing),
         ];
         let kind_changed = prev_kind != next_patch.kind;
+        let art_default_changed = prev_default_art != next_patch.default_articulation;
         *self.patch = next_patch;
+        self.gesture_scheduler.clear_runs();
         let disabled_ir = BodyIrPatch::disabled();
         for (idx, conv) in self.body_convolvers.iter_mut().enumerate() {
             let ir_ref = self.patch.layers[idx]
@@ -1027,7 +1068,7 @@ impl DspEngine {
                 .unwrap_or(&disabled_ir);
             conv.set_ir(ir_ref, self.sample_rate);
         }
-        if kind_changed {
+        if kind_changed || art_default_changed {
             self.active_articulation = self.patch.default_articulation;
         }
         for li in 0..MAX_LAYERS {
@@ -1219,13 +1260,84 @@ impl DspEngine {
         }
 
         let vel = velocity.clamp(0.01, 1.0);
-        let vel_u7 = (vel * 127.0).round() as u8;
         self.mark_key_down(note);
         self.last_note = note as u32;
         self.last_velocity = vel;
 
+        // 1. 16-Step 303/ReBirth Groove Sequencer (when enabled, held key drives & transposes pattern)
+        if self.sequencer_cfg.enabled {
+            let eff_bpm = self.effective_bpm();
+            if let Some(trig) = self.gesture_scheduler.seq_note_on(
+                note,
+                vel,
+                &self.sequencer_cfg,
+                eff_bpm,
+                self.sample_rate as f64,
+            ) {
+                self.trigger_note_layers(
+                    trig.note,
+                    trig.midi_pitch,
+                    trig.velocity,
+                    trig.pan_override,
+                    trig.accented,
+                    macros,
+                );
+            }
+            return;
+        }
+
+        // 2. One-shot physics-captured gesture (e.g. Mark Tree Run Up / Run Down starting from `note`)
+        let gesture_idx = self.patch.performance.gestures
+            [..self.patch.performance.gesture_count.min(MAX_GESTURES)]
+            .iter()
+            .position(|g| g.articulation == self.active_articulation && g.event_count > 0);
+        if let Some(g_idx) = gesture_idx {
+            let mut trigs = [ScheduledTrigger {
+                note: 0,
+                midi_pitch: 0.0,
+                velocity: 0.0,
+                pan_override: None,
+                accented: false,
+            }; 8];
+            // Velocity gently scales sweep speed (soft brush = leisurely, brisk swipe = faster)
+            let speed_scale = 0.78 + 0.44 * vel;
+            let n_imm = self.gesture_scheduler.launch_gesture(
+                &self.patch.performance.gestures[g_idx],
+                note,
+                vel,
+                speed_scale,
+                &mut trigs,
+            );
+            for trig in &trigs[..n_imm] {
+                self.trigger_note_layers(
+                    trig.note,
+                    trig.midi_pitch,
+                    trig.velocity,
+                    trig.pan_override,
+                    trig.accented,
+                    macros,
+                );
+            }
+            return;
+        }
+
+        self.trigger_note_layers(note, note as f32, vel, None, false, macros);
+    }
+
+    fn trigger_note_layers(
+        &mut self,
+        note: u8,
+        midi_pitch: f32,
+        vel: f32,
+        pan_override: Option<f32>,
+        accented: bool,
+        macros: &DspMacroParams,
+    ) {
+        let vel_u7 = (vel * 127.0).round() as u8;
+        let frac_semis = midi_pitch - note as f32;
+
         let bend_semis =
-            self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0);
+            self.pitch_bend_norm * macros.pitch_bend_range_semitones.clamp(0.0, 24.0) + frac_semis;
 
         if macros.key_noise {
             let (click_hz, click_dur, click_gain) = match self.patch.kind {
@@ -1290,8 +1402,10 @@ impl DspEngine {
                     breath_kpa = (breath_kpa * 1.38).min(6.5);
                 }
                 self.last_breath_kpa = breath_kpa;
-                let mut emb_offset =
-                    (l_bright + 0.25 * self.cc1_mod_wheel).clamp(-1.0, 1.25);
+                let mut emb_offset = (l_bright
+                    + 0.25 * self.cc1_mod_wheel
+                    + if accented { 0.30 } else { 0.0 })
+                .clamp(-1.0, 1.25);
                 if art == ArticulationMode::WindMuted {
                     emb_offset = (emb_offset - 0.55).clamp(-1.0, 1.25);
                 } else if art == ArticulationMode::WindOverblow {
@@ -1422,10 +1536,11 @@ impl DspEngine {
             } else if self.patch.layers[layer_idx].use_vk_plate {
                 let slot_idx = self.select_vk_plate_voice_slot(note, layer_idx as u8);
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
-                let hard_stick = matches!(
-                    art,
-                    ArticulationMode::PercHardStick | ArticulationMode::DrumRimshot
-                );
+                let hard_stick = accented
+                    || matches!(
+                        art,
+                        ArticulationMode::PercHardStick | ArticulationMode::DrumRimshot
+                    );
                 let mut damp_scale = l_damp;
                 if self.choke_held {
                     damp_scale *= 0.12;
@@ -1446,10 +1561,11 @@ impl DspEngine {
                 let slot_idx = self.select_drum_voice_slot(note, layer_idx as u8);
                 let target_hz = midi_note_to_hz(note, bend_semis + layer_semis);
                 let strike_r = match art {
-                    ArticulationMode::DrumCenter => 0.14,
+                    ArticulationMode::DrumCenter => if accented { 0.34 } else { 0.14 },
                     ArticulationMode::DrumEdge => 0.72,
                     ArticulationMode::DrumRimshot => 0.82,
-                    _ => (0.28 + 0.35 * l_bright).clamp(0.08, 0.85),
+                    _ => (0.28 + 0.35 * l_bright + if accented { 0.22 } else { 0.0 })
+                        .clamp(0.08, 0.85),
                 };
                 let is_rimshot = art == ArticulationMode::DrumRimshot;
                 self.drum_voice_layer[slot_idx] = layer_idx as u8;
@@ -1464,11 +1580,12 @@ impl DspEngine {
                 );
             } else {
                 let slot_idx = self.select_modal_voice_slot(note, layer_idx as u8);
-                let unbent_hz = midi_note_to_hz(note, layer_semis);
-                let bend_mult = 2.0_f32.powf(bend_semis * (1.0 / 12.0));
+                let unbent_hz = midi_note_to_hz(note, layer_semis + frac_semis);
+                let bend_mult = 2.0_f32.powf((bend_semis - frac_semis) * (1.0 / 12.0));
                 let expr_drive = l_drive * (0.30 + 0.70 * self.cc11_expression);
                 let mut bright_off =
-                    (l_bright + 0.30 * self.cc1_mod_wheel).clamp(-1.0, 1.0);
+                    (l_bright + 0.30 * self.cc1_mod_wheel + if accented { 0.35 } else { 0.0 })
+                        .clamp(-1.0, 1.0);
                 let mut atk = l_atk.clamp(0.0012, 0.35);
                 let mut damp_scale = l_damp;
                 match art {
@@ -1514,6 +1631,9 @@ impl DspEngine {
                     has_ir,
                     &self.patch.layers[layer_idx].modal,
                 );
+                if let Some(pan) = pan_override {
+                    self.modal_voices[slot_idx].set_pan(pan);
+                }
             }
         }
     }
@@ -1539,6 +1659,26 @@ impl DspEngine {
         }
         self.mark_key_up(note);
 
+        if self.sequencer_cfg.enabled {
+            let fallback_held = if self.held_keys_hi != 0 {
+                Some(64 + (63 - self.held_keys_hi.leading_zeros()) as u8)
+            } else if self.held_keys_lo != 0 {
+                Some((63 - self.held_keys_lo.leading_zeros()) as u8)
+            } else {
+                None
+            };
+            let mut offs = [0u8; 8];
+            let n_off = self
+                .gesture_scheduler
+                .seq_note_off(note, fallback_held, &mut offs);
+            for &o in &offs[..n_off] {
+                self.release_note_layers(o, macros);
+            }
+        }
+        self.release_note_layers(note, macros);
+    }
+
+    fn release_note_layers(&mut self, note: u8, macros: &DspMacroParams) {
         let rel = macros.release_sec.clamp(0.008, 5.5);
         for v in self.wind_voices.iter_mut() {
             if v.active && !v.releasing && v.note == note {
@@ -1669,12 +1809,14 @@ impl DspEngine {
                 for conv in self.body_convolvers.iter_mut() {
                     conv.reset();
                 }
+                self.gesture_scheduler.reset();
                 self.choke_held = false;
                 self.held_keys_lo = 0;
                 self.held_keys_hi = 0;
                 self.sustain_pedal = false;
             }
             123 => {
+                self.gesture_scheduler.reset();
                 self.held_keys_lo = 0;
                 self.held_keys_hi = 0;
                 self.sustain_pedal = false;
@@ -2028,7 +2170,40 @@ impl DspEngine {
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
 
+        let eff_bpm = self.effective_bpm();
+        let mut sched_trigs = [ScheduledTrigger {
+            note: 0,
+            midi_pitch: 0.0,
+            velocity: 0.0,
+            pan_override: None,
+            accented: false,
+        }; 8];
+        let mut sched_offs = [0u8; 8];
+
         for n in 0..frames {
+            if self.gesture_scheduler.has_active_work() {
+                let (nt, no) = self.gesture_scheduler.tick_sample(
+                    sr as f64,
+                    eff_bpm,
+                    &self.sequencer_cfg,
+                    &mut sched_trigs,
+                    &mut sched_offs,
+                );
+                for &o in &sched_offs[..no] {
+                    self.release_note_layers(o, macros);
+                }
+                for trig in &sched_trigs[..nt] {
+                    self.trigger_note_layers(
+                        trig.note,
+                        trig.midi_pitch,
+                        trig.velocity,
+                        trig.pan_override,
+                        trig.accented,
+                        macros,
+                    );
+                }
+            }
+
             let mut dry_l = [0.0_f32; MAX_LAYERS];
             let mut dry_r = [0.0_f32; MAX_LAYERS];
             let mut send_l = [0.0_f32; MAX_LAYERS];
@@ -2228,6 +2403,7 @@ impl DspEngine {
             peak_r: self.last_peak_r,
             active_articulation: self.active_articulation,
             comp_gr_db: self.fx_rack.comp_gain_reduction_db(),
+            sequencer_playhead: self.gesture_scheduler.current_playhead(),
         }
     }
 }

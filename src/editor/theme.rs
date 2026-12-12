@@ -8,14 +8,14 @@ use nih_plug_egui::egui::{
 
 use crate::preset::{InstrumentKind, StringMaterialId};
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(15, 15, 17);
-pub const BG_CARD: Color32 = Color32::from_rgb(23, 23, 26);
-pub const BG_CARD_INNER: Color32 = Color32::from_rgb(11, 11, 13);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(35, 35, 39);
-pub const BG_HOVER: Color32 = Color32::from_rgb(46, 46, 52);
+pub const BG_CANVAS: Color32 = Color32::from_rgb(13, 15, 19);
+pub const BG_CARD: Color32 = Color32::from_rgb(20, 23, 29);
+pub const BG_CARD_INNER: Color32 = Color32::from_rgb(15, 17, 22);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(27, 31, 39);
+pub const BG_HOVER: Color32 = Color32::from_rgb(36, 41, 52);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(52, 52, 58);
-pub const BORDER_ACTIVE: Color32 = Color32::from_rgb(56, 214, 255);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 22);
+pub const BORDER_ACTIVE: Color32 = Color32::from_rgb(56, 189, 248);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 242, 244);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 168, 176);
@@ -249,64 +249,36 @@ pub fn paint_neon_circle_glow(
     );
 }
 
-/// Paints a genuine 9-slice optical Gaussian neon-tube glow (`neon_frame_glow.png`) around `rect`,
-/// plus a crisp white-hot glass filament core right on the tube centerline. Zero banding, zero chunky outlines!
+/// Paints a sleek, modern 2026 1px hairline border with a subtle top specular edge
+/// (replaces the dated multi-pass Tron neon-tube glow frame).
 pub fn paint_neon_frame_9slice(
     painter: &egui::Painter,
-    neon_tex: Option<egui::TextureId>,
+    _neon_tex: Option<egui::TextureId>,
     rect: Rect,
     corner_radius: u8,
     color: Color32,
     intensity: f32,
 ) {
     let e = intensity.clamp(0.0, 1.0);
-    if let Some(tex) = neon_tex {
-        // `neon_frame_glow.png` is 128x128 with pad=24px, corner_r=22px, and 48px corner slices.
-        // Scale by 0.48x -> pad_out = 11.5px, corner_r = 10.5px (matches CornerRadius 10-12 cleanly!).
-        let scale = 0.48_f32;
-        let pad_out = 24.0_f32 * scale;
-        let slice_px = 48.0_f32 * scale;
-        let u_s = 48.0_f32 / 128.0_f32;
-
-        let outer = rect.expand(pad_out);
-        let x0 = outer.left();
-        let x1 = (outer.left() + slice_px).min(outer.center().x);
-        let x2 = (outer.right() - slice_px).max(outer.center().x);
-        let x3 = outer.right();
-
-        let y0 = outer.top();
-        let y1 = (outer.top() + slice_px).min(outer.center().y);
-        let y2 = (outer.bottom() - slice_px).max(outer.center().y);
-        let y3 = outer.bottom();
-
-        let xs = [x0, x1, x2, x3];
-        let ys = [y0, y1, y2, y3];
-        let us = [0.0_f32, u_s, 1.0 - u_s, 1.0];
-        let vs = [0.0_f32, u_s, 1.0 - u_s, 1.0];
-
-        let glow_tint = with_alpha(color, (110.0 + 100.0 * e).min(220.0) as u8);
-        for row in 0..3 {
-            for col in 0..3 {
-                if row == 1 && col == 1 {
-                    continue; // Inner fade already reached exact 0.0 inside the 48px slice!
-                }
-                let r = Rect::from_min_max(Pos2::new(xs[col], ys[row]), Pos2::new(xs[col + 1], ys[row + 1]));
-                let uv = Rect::from_min_max(Pos2::new(us[col], vs[row]), Pos2::new(us[col + 1], vs[row + 1]));
-                if r.width() > 0.5 && r.height() > 0.5 {
-                    painter.image(tex, r, uv, glow_tint);
-                }
-            }
-        }
-    }
-
-    // Crisp white-hot glass neon filament right on the tube centerline
-    let filament = lerp_color(color, Color32::WHITE, 0.50);
+    // Clean neutral hairline border with only a whisper of accent tint when active
+    let neutral_alpha = (18.0 + 10.0 * e) as u8;
     painter.rect_stroke(
         rect,
-        CornerRadius::same(corner_radius),
-        Stroke::new(1.2_f32, with_alpha(filament, (165.0 + 75.0 * e).min(245.0) as u8)),
+        CornerRadius::same(corner_radius.min(8)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, neutral_alpha)),
         StrokeKind::Inside,
     );
+    // Subtle top edge highlight for tonal elevation
+    let inset = corner_radius.min(8) as f32;
+    if rect.width() > inset * 2.0 + 4.0 {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + inset, rect.top() + 0.5),
+                Pos2::new(rect.right() - inset, rect.top() + 0.5),
+            ],
+            Stroke::new(1.0_f32, with_alpha(lerp_color(Color32::WHITE, color, 0.25), (22.0 + 18.0 * e) as u8)),
+        );
+    }
 }
 
 /// Paints a clean, restrained 1px hairline accent border (zero chunky/overlapping outlines).
@@ -397,33 +369,56 @@ pub fn apply_studio_theme(ctx: &Context) {
     visuals.faint_bg_color = BG_CARD;
     visuals.override_text_color = Some(TEXT_PRIMARY);
 
-    let cr7 = CornerRadius::same(7);
+    let cr6 = CornerRadius::same(6);
+    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 16);
+    visuals.faint_bg_color = Color32::from_rgb(18, 20, 25);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(175),
+    };
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+
+    visuals.slider_trailing_fill = true;
+
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 62));
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = cr7;
+    visuals.widgets.noninteractive.corner_radius = cr6;
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(32, 32, 36, 225);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(32, 32, 36, 225);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    // Sleek dark brushed-gunmetal buttons (`weak_bg_fill`) & clearly visible slider rails (`bg_fill`)
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(40, 46, 58);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 28, 36);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(66, 73, 88));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = cr7;
+    visuals.widgets.inactive.corner_radius = cr6;
 
-    visuals.widgets.hovered.bg_fill = BG_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.1_f32, Color32::from_rgb(120, 120, 130));
+    // Luminous hover state with subtle cyan edge highlight
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 62, 78);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 42, 54);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.15_f32, with_alpha(ACCENT_CYAN, 175));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = cr7;
+    visuals.widgets.hovered.corner_radius = cr6;
+    visuals.widgets.hovered.expansion = 0.5;
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(54, 54, 60);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(54, 54, 60);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, Color32::from_rgb(160, 160, 170));
+    // Tactile pressed / dragging state with neon cyan core
+    visuals.widgets.active.bg_fill = Color32::from_rgb(28, 66, 86);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(22, 50, 66);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.3_f32, ACCENT_CYAN);
     visuals.widgets.active.fg_stroke = Stroke::new(1.4_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = cr7;
+    visuals.widgets.active.corner_radius = cr6;
 
-    visuals.selection.bg_fill = Color32::from_rgb(58, 58, 66);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(175, 175, 185));
+    // Open ComboBox / dropdown state
+    visuals.widgets.open.bg_fill = Color32::from_rgb(22, 34, 46);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(22, 34, 46);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, with_alpha(ACCENT_CYAN, 190));
+    visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    visuals.widgets.open.corner_radius = cr6;
+
+    visuals.selection.bg_fill = Color32::from_rgb(34, 148, 204);
+    visuals.selection.stroke = Stroke::new(1.1_f32, ACCENT_CYAN);
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
@@ -437,22 +432,22 @@ pub fn apply_studio_theme(ctx: &Context) {
     ctx.set_style(style);
 }
 
-/// Translucent recessed carbon hardware card container.
+/// Modern flat graphite studio panel container with crisp 1px hairline border.
 pub fn studio_card() -> Frame {
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(19, 19, 22, 222))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(60, 60, 66, 175)))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::same(10))
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(9))
 }
 
-/// Compact carbon hardware top strip container.
+/// Sleek flat top header strip container.
 pub fn header_bar_frame() -> Frame {
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(17, 17, 20, 228))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(60, 60, 66, 180)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 7))
+        .fill(Color32::from_rgb(17, 20, 26))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 6))
 }
 
 /// Renders a section label with a small glowing LED dot.

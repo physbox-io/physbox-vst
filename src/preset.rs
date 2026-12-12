@@ -167,6 +167,9 @@ pub enum ArticulationMode {
     DrumRimshot = 14,
     // Rubbed Singing Rim (Crystal Bowl / Tibetan Bowl / Wineglass)
     RimRub = 15,
+    // Physics-captured Mark Tree / Chime Array runs
+    ChimeRunUp = 16,
+    ChimeRunDown = 17,
     /// Forward-compatible fallback for future `.meshvst` articulation modes.
     #[serde(other)]
     Custom = 255,
@@ -195,6 +198,8 @@ impl ArticulationMode {
             13 => Self::DrumEdge,
             14 => Self::DrumRimshot,
             15 => Self::RimRub,
+            16 => Self::ChimeRunUp,
+            17 => Self::ChimeRunDown,
             255 => Self::Custom,
             _ => Self::Bow,
         }
@@ -218,6 +223,8 @@ impl ArticulationMode {
             Self::DrumEdge => "EDGE",
             Self::DrumRimshot => "RIMSHOT",
             Self::RimRub => "RIM RUB",
+            Self::ChimeRunUp => "RUN UP",
+            Self::ChimeRunDown => "RUN DOWN",
             Self::Custom => "CUSTOM",
         }
     }
@@ -240,6 +247,8 @@ impl ArticulationMode {
             Self::DrumEdge => "EDG",
             Self::DrumRimshot => "RIM",
             Self::RimRub => "RUB",
+            Self::ChimeRunUp => "UP",
+            Self::ChimeRunDown => "DN",
             Self::Custom => "EXT",
         }
     }
@@ -801,6 +810,16 @@ pub struct MembranePreset {
     pub rimshot_sensitivity: f32,
 }
 
+fn default_wash_decay_sec() -> f32 {
+    0.42
+}
+fn default_sizzle_decay_sec() -> f32 {
+    0.22
+}
+fn default_air_rolloff_hz() -> f32 {
+    11_600.0
+}
+
 /// v3 VK-Modal nonlinear plate / cymbal preset exported from Mesh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NonlinearPlatePreset {
@@ -814,6 +833,16 @@ pub struct NonlinearPlatePreset {
     pub shimmer_mix: f32,
     #[serde(default)]
     pub arch_ratio: f32,
+    #[serde(default = "default_wash_decay_sec")]
+    pub wash_decay_sec: f32,
+    #[serde(default = "default_sizzle_decay_sec")]
+    pub sizzle_decay_sec: f32,
+    #[serde(default = "default_air_rolloff_hz")]
+    pub air_rolloff_hz: f32,
+    #[serde(default = "default_one_f32")]
+    pub stick_attack_gain: f32,
+    #[serde(default = "default_one_f32")]
+    pub bronze_damping: f32,
 }
 
 /// One 3D Love-Kirchhoff azimuthal shell doublet mode `(n, 0)` for Stribeck rubbed-rim synthesis.
@@ -1423,6 +1452,44 @@ impl BodyIrPayload {
     }
 }
 
+/// One physics-captured micro-strike inside a `.meshvst` performance gesture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GestureEventPreset {
+    #[serde(default)]
+    pub time_sec: f32,
+    #[serde(default)]
+    pub semitone_offset: f32,
+    #[serde(default = "default_one_f32")]
+    pub velocity: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub is_secondary: bool,
+}
+
+/// Named one-shot gesture timeline exported from Mesh (e.g. Mark Tree Run Up / Run Down).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GesturePreset {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub articulation: ArticulationMode,
+    #[serde(default)]
+    pub duration_sec: f32,
+    #[serde(default)]
+    pub events: Vec<GestureEventPreset>,
+}
+
+/// Optional performance block in `.meshvst` v3 (physics-captured gestures + 16-step sequencer).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PerformancePreset {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gestures: Vec<GesturePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequencer: Option<crate::dsp::gesture::SequencerConfig>,
+}
+
 /// Complete `.meshvst` / JSON v2 preset exported from a 3D Mesh simulation scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshAcousticPreset {
@@ -1470,6 +1537,8 @@ pub struct MeshAcousticPreset {
     pub default_articulation: Option<ArticulationMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyswitches: Vec<KeyswitchEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<PerformancePreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Layer 1 mixer settings (enabled, muted, solo, volume, pan, transpose).
@@ -2304,19 +2373,41 @@ impl MeshAcousticPreset {
         let (use_vk_plate, vk_plate) = if let Some(np) = nonlinear_plate {
             let mut vp = crate::dsp::VkPlatePatch::default_b20_crash_cymbal();
             vp.crash_sensitivity = np.crash_sensitivity.clamp(0.2, 3.0);
-            vp.bloom_delay_ms = np.bloom_delay_ms.clamp(5.0, 180.0);
+            vp.bloom_delay_ms = np.bloom_delay_ms.clamp(4.0, 300.0);
             vp.pitch_glide_cents = np.pitch_glide_cents.clamp(0.0, 120.0);
             vp.shimmer_mix = np.shimmer_mix.clamp(0.0, 1.0);
             vp.arch_ratio = np.arch_ratio.clamp(0.0, 0.45);
+            vp.wash_decay_sec = np.wash_decay_sec.clamp(0.015, 1.5);
+            vp.sizzle_decay_sec = np.sizzle_decay_sec.clamp(0.010, 0.8);
+            vp.air_rolloff_hz = np.air_rolloff_hz.clamp(5000.0, 18_000.0);
+            vp.stick_attack_gain = np.stick_attack_gain.clamp(0.0, 2.0);
+            vp.bronze_damping = np.bronze_damping.clamp(0.4, 25.0);
             if let Some(m) = modal {
                 vp.fundamental_hz = m.fundamental_hz.clamp(40.0, 4000.0);
                 vp.quality_q = m.material.quality_q.clamp(40.0, 6000.0);
                 vp.brightness = m.material.brightness.clamp(0.1, 1.0);
                 if !m.raw_freqs_hz.is_empty() && m.fundamental_hz > 10.0 {
                     let count = m.raw_freqs_hz.len().min(crate::dsp::MAX_VK_MODES);
-                    vp.mode_count = count;
                     for (i, &f) in m.raw_freqs_hz.iter().take(count).enumerate() {
                         vp.mode_ratios[i] = (f / m.fundamental_hz).clamp(0.5, 40.0);
+                    }
+                    // When Mesh exports the lowest 4-8 Legendre-Rayleigh-Ritz modes, anchor those
+                    // real 3D ratios and keep the remaining Chladni overtone basis up to 36 modes
+                    // (matching `buildPlateModalBasis` in Mesh `vkModalPlate.ts`).
+                    if count < crate::dsp::MAX_VK_MODES {
+                        let last_real = vp.mode_ratios[count - 1];
+                        let base_next = vp.mode_ratios[count].max(1.0);
+                        let scale = if base_next <= last_real * 1.05 {
+                            (last_real * 1.12) / base_next
+                        } else {
+                            1.0
+                        };
+                        for ratio in vp.mode_ratios.iter_mut().take(crate::dsp::MAX_VK_MODES).skip(count) {
+                            *ratio = (*ratio * scale).clamp(0.5, 40.0);
+                        }
+                        vp.mode_count = crate::dsp::MAX_VK_MODES;
+                    } else {
+                        vp.mode_count = count;
                     }
                 }
             }
@@ -2509,6 +2600,63 @@ impl MeshAcousticPreset {
             ks_count += 1;
         }
 
+        let mut performance = crate::dsp::PerformancePatch::default();
+        if let Some(perf) = self.performance.as_ref() {
+            let mut g_count = 0usize;
+            for gp in perf.gestures.iter().take(crate::dsp::MAX_GESTURES) {
+                let mut track = crate::dsp::GestureTrack {
+                    articulation: gp.articulation,
+                    duration_sec: gp.duration_sec.clamp(0.05, 10.0),
+                    event_count: 0,
+                    events: [crate::dsp::GestureEvent::default(); crate::dsp::MAX_GESTURE_EVENTS],
+                };
+                for ev in gp.events.iter().take(crate::dsp::MAX_GESTURE_EVENTS) {
+                    let time_sec = if ev.time_sec.is_finite() {
+                        ev.time_sec.clamp(0.0, 10.0)
+                    } else {
+                        0.0
+                    };
+                    let semitone_offset = if ev.semitone_offset.is_finite() {
+                        ev.semitone_offset.clamp(-48.0, 48.0)
+                    } else {
+                        0.0
+                    };
+                    let velocity = if ev.velocity.is_finite() {
+                        ev.velocity.clamp(0.02, 1.0)
+                    } else {
+                        0.75
+                    };
+                    let pan = if ev.pan.is_finite() {
+                        ev.pan.clamp(-0.9, 0.9)
+                    } else {
+                        0.0
+                    };
+                    track.events[track.event_count] = crate::dsp::GestureEvent {
+                        time_sec,
+                        semitone_offset,
+                        velocity,
+                        pan,
+                        is_secondary: ev.is_secondary,
+                    };
+                    track.event_count += 1;
+                }
+                if track.event_count > 1 {
+                    track.events[..track.event_count]
+                        .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+                }
+                if track.event_count > 0 {
+                    performance.gestures[g_count] = track;
+                    g_count += 1;
+                }
+            }
+            performance.gesture_count = g_count;
+            if let Some(seq) = perf.sequencer.as_ref() {
+                let mut sc = seq.clone();
+                sc.clamp_in_place();
+                performance.default_sequencer = sc;
+            }
+        }
+
         ActiveDspPatch {
             kind: layer0.kind,
             wind: layer0.wind,
@@ -2519,6 +2667,7 @@ impl MeshAcousticPreset {
             default_articulation: self.effective_default_articulation(),
             keyswitches,
             keyswitch_count: ks_count,
+            performance,
         }
     }
 }
@@ -2592,6 +2741,14 @@ const FACTORY_PRESET_JSONS: &[(&str, &str)] = &[
         "17_copper_kettle_timpani.meshvst",
         include_str!("../presets/17_copper_kettle_timpani.meshvst"),
     ),
+    (
+        "18_b20_closed_hihat.meshvst",
+        include_str!("../presets/18_b20_closed_hihat.meshvst"),
+    ),
+    (
+        "19_mark_tree_bar_chimes.meshvst",
+        include_str!("../presets/19_mark_tree_bar_chimes.meshvst"),
+    ),
 ];
 
 /// Returns all built-in Mesh v3 factory presets (9 embedded `.meshvst` files + 10 curated v3 showcase presets).
@@ -2618,7 +2775,7 @@ mod tests {
     #[test]
     fn all_eight_factory_presets_parse_decode_pngs_and_body_irs() {
         let presets = factory_presets();
-        assert_eq!(presets.len(), 19);
+        assert_eq!(presets.len(), 21);
 
         let mut saw_cello = false;
         let mut saw_whoopee = false;

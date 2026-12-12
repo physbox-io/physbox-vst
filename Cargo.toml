@@ -39,7 +39,7 @@ base64 = "0.22"
 eframe = { version = "=0.31.1", optional = true, default-features = false, features = ["glow", "default_fonts", "x11"] }
 cpal = { version = "0.15", optional = true }
 midir = { version = "0.10", optional = true }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }

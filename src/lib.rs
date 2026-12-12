@@ -30,6 +30,7 @@ pub struct MeshAcousticPlugin {
     shared: Arc<SharedPluginState>,
     dsp: DspEngine,
     loaded_preset_revision: u64,
+    loaded_seq_revision: u64,
 }
 
 impl Default for MeshAcousticPlugin {
@@ -43,12 +44,15 @@ impl Default for MeshAcousticPlugin {
         let initial_patch = shared.active_patch.read().clone();
         dsp.set_patch(initial_patch);
         let rev = shared.revision();
+        let seq_rev = shared.sequencer_revision();
+        dsp.set_sequencer_config(shared.sequencer_config());
 
         Self {
             params,
             shared,
             dsp,
             loaded_preset_revision: rev,
+            loaded_seq_revision: seq_rev,
         }
     }
 }
@@ -61,6 +65,13 @@ impl MeshAcousticPlugin {
             if let Some(patch_guard) = self.shared.active_patch.try_read() {
                 self.dsp.set_patch(patch_guard.clone());
                 self.loaded_preset_revision = current_rev;
+            }
+        }
+        let seq_rev = self.shared.sequencer_revision();
+        if seq_rev != self.loaded_seq_revision {
+            if let Some(seq_guard) = self.shared.sequencer.try_read() {
+                self.dsp.set_sequencer_config(seq_guard.clone());
+                self.loaded_seq_revision = seq_rev;
             }
         }
     }
@@ -171,6 +182,7 @@ impl Plugin for MeshAcousticPlugin {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         self.sync_preset_nonblocking();
+        self.dsp.set_host_bpm(context.transport().tempo);
 
         let num_samples = buffer.samples();
         if num_samples == 0 {

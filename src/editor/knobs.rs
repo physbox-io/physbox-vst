@@ -9,10 +9,7 @@ use nih_plug_egui::egui::{
     Stroke, StrokeKind, TextEdit, TextureId, Ui, Vec2, Widget,
 };
 
-use super::theme::{
-    lerp_color, paint_gaussian_glow, with_alpha, BG_CARD_INNER, BG_ELEVATED, BORDER_SUBTLE,
-    TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use super::theme::{lerp_color, with_alpha, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY};
 
 const ARC_START_RAD: f32 = 0.75 * std::f32::consts::PI; // 135 deg (bottom-left)
 const ARC_SWEEP_RAD: f32 = 1.50 * std::f32::consts::PI; // 270 deg sweep -> 45 deg (bottom-right)
@@ -369,34 +366,22 @@ impl<P: Param> Widget for MacroKnob<'_, P> {
                 );
             }
 
-            // Recessed dark arc track
+            // Clean modern 2.6px dark track (FabFilter / Minimal Audio aesthetic)
             draw_arc(
                 painter,
                 knob_center,
                 outer_r,
                 ARC_START_RAD,
                 ARC_SWEEP_RAD,
-                Stroke::new(if is_hero { 4.2_f32 } else { 3.4_f32 }, BG_CARD_INNER),
-                30,
+                Stroke::new(if is_hero { 3.0_f32 } else { 2.6_f32 }, Color32::from_rgb(38, 43, 54)),
+                32,
             );
 
-            // Genuine optical Gaussian neon arc bloom along the active sweep (silky, zero crayon edges!)
+            // Crisp anti-aliased value arc with only a subtle whisper underlay (no blurry neon smear)
             if mod_norm > 0.003 {
                 let segs = ((32.0 * mod_norm).ceil() as usize).max(3);
                 let sweep = ARC_SWEEP_RAD * mod_norm;
 
-                // Stamp smooth radial Gaussian discs along the active arc for real optical bloom
-                let bloom_pts = ((16.0 * mod_norm).ceil() as usize).max(2);
-                let bloom_r = if is_hero { 16.0 } else { 11.5 };
-                let bloom_a = if active_hl { 72u8 } else { 48u8 };
-                for i in 0..=bloom_pts {
-                    let t = i as f32 / bloom_pts as f32;
-                    let a = ARC_START_RAD + sweep * t;
-                    let pt = knob_center + Vec2::new(a.cos(), a.sin()) * outer_r;
-                    paint_gaussian_glow(painter, self.glow_texture, pt, bloom_r, self.accent, bloom_a);
-                }
-
-                // Crisp luminous neon tube + white-hot inner filament
                 draw_arc(
                     painter,
                     knob_center,
@@ -404,8 +389,8 @@ impl<P: Param> Widget for MacroKnob<'_, P> {
                     ARC_START_RAD,
                     sweep,
                     Stroke::new(
-                        if is_hero { 3.2_f32 } else { 2.4_f32 },
-                        self.accent,
+                        if is_hero { 5.5_f32 } else { 4.8_f32 },
+                        with_alpha(self.accent, if active_hl { 38 } else { 24 }),
                     ),
                     segs,
                 );
@@ -416,56 +401,51 @@ impl<P: Param> Widget for MacroKnob<'_, P> {
                     ARC_START_RAD,
                     sweep,
                     Stroke::new(
-                        if is_hero { 1.3_f32 } else { 1.0_f32 },
-                        lerp_color(self.accent, Color32::WHITE, if active_hl { 0.65 } else { 0.45 }),
+                        if is_hero { 2.8_f32 } else { 2.4_f32 },
+                        if active_hl {
+                            lerp_color(self.accent, Color32::WHITE, 0.22)
+                        } else {
+                            self.accent
+                        },
                     ),
                     segs,
                 );
             }
 
-            // Photorealistic machined aluminum knob cap sprite (or clean vector fallback)
-            if let Some(tex_id) = self.cap_texture {
-                // `knob_cap.png` has outer radius at ~0.85 of half-size, so expand rect slightly
-                let sprite_size = Vec2::splat(body_r * 2.36);
-                let sprite_rect = Rect::from_center_size(knob_center, sprite_size);
-                let tint = if response.dragged() {
-                    Color32::from_rgb(255, 255, 255)
-                } else if response.hovered() {
-                    Color32::from_rgb(245, 248, 255)
-                } else {
-                    Color32::from_rgb(232, 236, 244)
-                };
-                painter.image(
-                    tex_id,
-                    sprite_rect,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    tint,
-                );
+            // Matte precision graphite knob cap with subtle top-lit 1px bevel rim
+            let _ = self.cap_texture;
+            let _ = self.glow_texture;
+            let cap_fill = if response.dragged() {
+                Color32::from_rgb(36, 41, 52)
+            } else if response.hovered() {
+                Color32::from_rgb(32, 37, 47)
             } else {
-                painter.circle_filled(knob_center, body_r, BG_ELEVATED);
-                painter.circle_stroke(
-                    knob_center,
-                    body_r,
-                    Stroke::new(1.2_f32, if active_hl { self.accent } else { BORDER_SUBTLE }),
-                );
-            }
+                Color32::from_rgb(27, 31, 40)
+            };
+            painter.circle_filled(knob_center + Vec2::new(0.0, 1.5), body_r, Color32::from_black_alpha(95));
+            painter.circle_filled(knob_center, body_r, cap_fill);
+            painter.circle_stroke(
+                knob_center,
+                body_r,
+                Stroke::new(
+                    1.1_f32,
+                    if active_hl {
+                        with_alpha(self.accent, 175)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    },
+                ),
+            );
+            painter.circle_filled(knob_center, body_r * 0.78, Color32::from_rgb(23, 27, 35));
 
-            // Crisp neon-lit hardware indicator line & LED pip on the rotating cap
+            // Crisp radial pointer notch on the rotating cap
             let angle = ARC_START_RAD + ARC_SWEEP_RAD * unmod_norm;
             let dir = Vec2::new(angle.cos(), angle.sin());
-            let p_inner = knob_center + dir * (body_r * 0.24);
-            let p_outer = knob_center + dir * (body_r * 0.72);
+            let p_inner = knob_center + dir * (body_r * 0.36);
+            let p_outer = knob_center + dir * (body_r * 0.84);
             painter.line_segment(
                 [p_inner, p_outer],
-                Stroke::new(if is_hero { 2.6_f32 } else { 2.0_f32 }, Color32::from_rgb(238, 244, 255)),
-            );
-            paint_gaussian_glow(
-                painter,
-                self.glow_texture,
-                p_outer,
-                if is_hero { 10.5 } else { 7.5 },
-                self.accent,
-                if active_hl { 185 } else { 125 },
+                Stroke::new(if is_hero { 2.2_f32 } else { 2.0_f32 }, Color32::from_rgb(243, 244, 246)),
             );
             painter.circle_filled(
                 p_outer,

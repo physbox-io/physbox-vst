@@ -2,17 +2,17 @@
   "version": 3,
   "meta": {
     "schema": "meshvst/v3",
-    "exported_at": "2026-12-11T05:13:16.517Z",
+    "exported_at": "2026-12-12T01:06:41.436Z",
     "exporter": "physbox-mesh",
     "scene_name": "Thin B20 Bronze Crash Cymbal",
-    "node_count": 11,
+    "node_count": 13,
     "solver_features": [
       "legendre_rayleigh_ritz",
       "vk_nonlinear_plate"
     ]
   },
   "id": "thin_b20_bronze_crash_cymbal",
-  "name": "B20 Cast Bronze 18\" Crash Cymbal",
+  "name": "B20 Bronze Crash Cymbal",
   "category": "Percussion",
   "description": "Soft metal (Aluminium / Brass) plate resonator (f0 = 350.26 Hz, overtone ratio 1.447x, 4 modes) exported from Mesh 3D modal solver.",
   "source_mesh_node": "crash_cymbal",
@@ -139,7 +139,12 @@
     "bloom_delay_ms": 65,
     "pitch_glide_cents": 32,
     "shimmer_mix": 0.88,
-    "arch_ratio": 0.12
+    "arch_ratio": 0.12,
+    "wash_decay_sec": 0.42,
+    "sizzle_decay_sec": 0.22,
+    "air_rolloff_hz": 11600,
+    "stick_attack_gain": 1,
+    "bronze_damping": 1
   },
   "string_bank": [],
   "bridge_admittance": null,

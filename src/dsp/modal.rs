@@ -519,6 +519,16 @@ impl ModalSynthVoice {
         self.reset();
     }
 
+    /// Overrides stereo pan (`-1.0` hard left .. `+1.0` hard right) for spatial gestures (e.g. Mark Tree).
+    #[inline]
+    pub fn set_pan(&mut self, pan: f32) {
+        let p = pan.clamp(-1.0, 1.0);
+        self.base_pan = p;
+        let angle = (p * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
+        self.pan_l = angle.cos();
+        self.pan_r = angle.sin();
+    }
+
     pub fn reset(&mut self) {
         self.active = false;
         self.releasing = false;

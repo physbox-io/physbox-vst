@@ -119,6 +119,7 @@ struct Renderer {
     shared: Arc<SharedPluginState>,
     midi: Arc<MidiRing>,
     loaded_rev: u64,
+    loaded_seq_rev: u64,
     channels: usize,
     callbacks: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
@@ -133,6 +134,13 @@ impl Renderer {
             if let Some(guard) = self.shared.active_patch.try_read() {
                 self.dsp.set_patch(guard.clone());
                 self.loaded_rev = rev;
+            }
+        }
+        let seq_rev = self.shared.sequencer_revision();
+        if seq_rev != self.loaded_seq_rev {
+            if let Some(guard) = self.shared.sequencer.try_read() {
+                self.dsp.set_sequencer_config(guard.clone());
+                self.loaded_seq_rev = seq_rev;
             }
         }
     }
@@ -313,6 +321,7 @@ fn try_open_config(
     let mut dsp = DspEngine::new();
     dsp.initialize(sr);
     dsp.set_patch(shared.active_patch.read().clone());
+    dsp.set_sequencer_config(shared.sequencer_config());
 
     let callbacks = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
@@ -324,6 +333,7 @@ fn try_open_config(
         shared: shared.clone(),
         midi: midi.clone(),
         loaded_rev: shared.revision(),
+        loaded_seq_rev: shared.sequencer_revision(),
         channels,
         callbacks: callbacks.clone(),
         frames: frames.clone(),

@@ -642,8 +642,9 @@ impl GlobalFxRack {
                 self.shimmer_fb_r *= 0.992;
             }
 
-            let dry_g = (1.0 - 0.42 * eff_rev_mix).clamp(0.0, 1.0);
-            let wet_g = eff_rev_mix * 1.22;
+            // Parallel chamber send balance calibrated to match Mesh's studio chamber convolution IR
+            let dry_g = (1.0 - 0.18 * eff_rev_mix).clamp(0.0, 1.0);
+            let wet_g = eff_rev_mix * 2.15;
             l = l * dry_g + wet_l * wet_g;
             r = r * dry_g + wet_r * wet_g;
         }

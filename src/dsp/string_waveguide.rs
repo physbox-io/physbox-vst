@@ -905,10 +905,11 @@ impl StringWaveguideVoice {
         self.radiation_gain = clamp_finite(patch.radiation_gain as f64, 0.45, 1.4, 1.0);
         if mode == StringExcitationMode::Hammer {
             // Natural concert-grand keyboard stereo spread (bass left -> treble right, matching Mesh's 1.3 m harp)
+            // Scaled by SQRT_2 so center pan = (1.0, 1.0) with 0 dB gain loss (matching `new()`).
             let pan = ((note as f32 - 60.0) / 42.0).clamp(-0.62, 0.62);
             let pan_rad = (pan * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
-            self.pan_l = pan_rad.cos();
-            self.pan_r = pan_rad.sin();
+            self.pan_l = pan_rad.cos() * std::f32::consts::SQRT_2;
+            self.pan_r = pan_rad.sin() * std::f32::consts::SQRT_2;
         }
         // Per-voice 2nd-order output lowpass matching modalAudioWorklet.ts:2352-2355, 2532-2534
         self.pluck_lp_enabled = mode != StringExcitationMode::Bow;
@@ -1683,7 +1684,14 @@ impl StringWaveguideVoice {
             };
             let dry = mono * dry_g;
             let send = mono * send_g;
-            (dry * self.pan_l, dry * self.pan_r, send * self.pan_l, send * self.pan_r)
+            if is_hammer {
+                // Match `modalAudioWorklet.ts:2370-2373`: dry wire is keyboard-panned, while the
+                // stereo 3D FDTD spruce soundboard IR receives unpanned bridge excitation so C3/C5
+                // are not double-panned by ±4 dB!
+                (dry * self.pan_l, dry * self.pan_r, send, send)
+            } else {
+                (dry * self.pan_l, dry * self.pan_r, send * self.pan_l, send * self.pan_r)
+            }
         } else {
             (mono * self.pan_l, mono * self.pan_r, 0.0, 0.0)
         }

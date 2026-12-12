@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use nih_plug::params::persist::PersistentField;
@@ -12,7 +12,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
 
-use crate::dsp::{ActiveDspPatch, DspMacroParams, DspTelemetry, FxRackParams};
+use crate::dsp::{ActiveDspPatch, DspMacroParams, DspTelemetry, FxRackParams, SequencerConfig};
 use crate::preset::{factory_presets, ArticulationMode, LayerPreset, MeshAcousticPreset};
 
 const AUDITION_RING_CAP: usize = 64;
@@ -204,6 +204,11 @@ pub struct SharedPluginState {
     pub fx_params: RwLock<FxRackParams>,
     pub fx_lock: AtomicBool,
 
+    // 16-step 303/ReBirth groove sequencer state (read non-blocking on audio thread!)
+    pub sequencer: RwLock<SequencerConfig>,
+    pub sequencer_revision: AtomicU64,
+    pub sequencer_playhead: AtomicI8,
+
     // Lock-free GUI / QWERTY -> DSP audition mini-keyboard queue
     pub audition_queue: AuditionQueue,
 }
@@ -220,6 +225,7 @@ impl SharedPluginState {
         let initial = factory_presets().first().cloned().unwrap_or_default();
         let patch = initial.to_active_dsp_patch_for_rate(default_sr);
         let default_art = patch.default_articulation.to_u8();
+        let default_seq = patch.performance.default_sequencer.clone();
         let raw_json = initial.to_pretty_json().unwrap_or_default();
         let source = format!("Factory: {}", initial.name);
         Self {
@@ -244,6 +250,9 @@ impl SharedPluginState {
             comp_gr_db_bits: AtomicU32::new(0.0_f32.to_bits()),
             fx_params: RwLock::new(FxRackParams::default()),
             fx_lock: AtomicBool::new(false),
+            sequencer: RwLock::new(default_seq),
+            sequencer_revision: AtomicU64::new(1),
+            sequencer_playhead: AtomicI8::new(-1),
             audition_queue: AuditionQueue::new(),
         }
     }
@@ -317,6 +326,15 @@ impl SharedPluginState {
             .store(next_patch.default_articulation.to_u8(), Ordering::Relaxed);
         if !self.is_fx_locked() {
             *self.fx_params.write() = next_fx;
+        }
+        let has_preset_seq = arc_preset
+            .performance
+            .as_ref()
+            .and_then(|p| p.sequencer.as_ref())
+            .is_some();
+        if has_preset_seq {
+            *self.sequencer.write() = next_patch.performance.default_sequencer.clone();
+            self.sequencer_revision.fetch_add(1, Ordering::AcqRel);
         }
 
         let old = std::mem::replace(&mut *self.active_patch.write(), next_patch);
@@ -420,6 +438,33 @@ impl SharedPluginState {
             .store(tel.active_articulation.to_u8(), Ordering::Relaxed);
         self.comp_gr_db_bits
             .store(tel.comp_gr_db.to_bits(), Ordering::Relaxed);
+        self.sequencer_playhead
+            .store(tel.sequencer_playhead, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn sequencer_revision(&self) -> u64 {
+        self.sequencer_revision.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn sequencer_playhead(&self) -> i8 {
+        self.sequencer_playhead.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn sequencer_config(&self) -> SequencerConfig {
+        self.sequencer.read().clone()
+    }
+
+    #[inline]
+    pub fn mutate_sequencer(&self, f: impl FnOnce(&mut SequencerConfig)) {
+        {
+            let mut guard = self.sequencer.write();
+            f(&mut guard);
+            guard.clamp_in_place();
+        }
+        self.sequencer_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]

@@ -396,7 +396,7 @@ pub fn format_active_notes(lo: u64, hi: u64, max_shown: usize) -> String {
         }
     }
     if total == 0 {
-        "MIDI / QWERTY Ready (Z..M / Q..I or Click Keys)".to_string()
+        "MIDI / QWERTY Ready (Z..M / Q..I)".to_string()
     } else if total > max_shown {
         format!("{} +{}", names.join(" · "), total - max_shown)
     } else {
@@ -631,26 +631,37 @@ pub fn show_midi_and_keyboard_strip(
             let combined_hi = telemetry.active_notes_hi | kb_state.latched_mask_hi | qwerty_hi;
             let notes_text = format_active_notes(combined_lo, combined_hi, 6);
 
+            // Fixed-width active notes readout box (never jumps or wraps neighboring controls!)
+            const NOTES_BOX_W: f32 = 240.0;
             egui::Frame::NONE
                 .fill(BG_CARD_INNER)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
-                    ui.set_min_width(195.0);
-                    ui.label(
-                        RichText::new(notes_text)
-                            .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(if any_active { ACCENT_CYAN } else { TEXT_MUTED }),
+                    ui.set_min_width(NOTES_BOX_W);
+                    ui.set_max_width(NOTES_BOX_W);
+                    ui.set_min_height(15.0);
+                    ui.set_max_height(15.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(notes_text)
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(if any_active { ACCENT_CYAN } else { TEXT_MUTED }),
+                        )
+                        .truncate(),
                     );
                 });
 
-            // Polyphony badge
+            // Polyphony badge (fixed width)
             let max_v = telemetry.max_voices.max(16);
-            ui.label(
-                RichText::new(format!("Voices {:>2}/{max_v}", telemetry.active_voices))
-                    .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+            ui.add_sized(
+                Vec2::new(78.0, 15.0),
+                egui::Label::new(
+                    RichText::new(format!("Voices {:>2}/{max_v}", telemetry.active_voices))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_SECONDARY),
+                ),
             );
 
             // Breath / Velocity mini meter
@@ -833,55 +844,37 @@ pub fn show_midi_and_keyboard_strip(
                 } else if active_midi {
                     ACCENT_EMERALD
                 } else if hovered {
-                    lerp_color(Color32::from_rgb(230, 236, 246), accent, 0.16)
+                    lerp_color(Color32::from_rgb(218, 222, 230), accent, 0.14)
                 } else {
-                    Color32::from_rgb(235, 239, 246)
+                    Color32::from_rgb(216, 220, 227)
                 };
 
                 painter.rect_filled(
                     wrect,
                     CornerRadius {
-                        nw: 1,
-                        ne: 1,
-                        sw: 4,
-                        se: 4,
+                        nw: 0,
+                        ne: 0,
+                        sw: 3,
+                        se: 3,
                     },
                     fill,
                 );
-                if active_ui || active_midi {
-                    let glow_col = if active_ui { accent } else { ACCENT_EMERALD };
-                    painter.rect_stroke(
-                        wrect.expand(1.5),
-                        CornerRadius {
-                            nw: 2,
-                            ne: 2,
-                            sw: 5,
-                            se: 5,
-                        },
-                        Stroke::new(5.5_f32, with_alpha(glow_col, 75)),
-                        StrokeKind::Outside,
-                    );
-                    painter.rect_stroke(
-                        wrect.shrink(1.0),
-                        CornerRadius {
-                            nw: 1,
-                            ne: 1,
-                            sw: 4,
-                            se: 4,
-                        },
-                        Stroke::new(1.8_f32, with_alpha(Color32::WHITE, 165)),
-                        StrokeKind::Inside,
-                    );
-                }
+                // Subtle top contact shadow under the keybed felt rail
+                let shadow_rect = Rect::from_min_max(
+                    wrect.min,
+                    Pos2::new(wrect.right(), (wrect.top() + 5.0).min(wrect.bottom())),
+                );
+                painter.rect_filled(shadow_rect, CornerRadius::ZERO, Color32::from_black_alpha(38));
+
                 painter.rect_stroke(
                     wrect,
                     CornerRadius {
-                        nw: 1,
-                        ne: 1,
-                        sw: 4,
-                        se: 4,
+                        nw: 0,
+                        ne: 0,
+                        sw: 3,
+                        se: 3,
                     },
-                    Stroke::new(1.0_f32, Color32::from_rgb(24, 30, 46)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(22, 25, 32)),
                     StrokeKind::Inside,
                 );
 
@@ -975,6 +968,12 @@ pub fn show_midi_and_keyboard_strip(
                     }
                 }
             }
+            // 2px muted crimson keybed felt rail across the top edge of the piano
+            let rail_rect = Rect::from_min_max(
+                kb_rect.min,
+                Pos2::new(kb_rect.right(), (kb_rect.top() + 2.5).min(kb_rect.bottom())),
+            );
+            painter.rect_filled(rail_rect, CornerRadius::ZERO, Color32::from_rgb(76, 28, 38));
         }
     });
     paint_neon_frame_9slice(
@@ -1012,10 +1011,14 @@ fn draw_inline_meter(ui: &mut Ui, label: &str, norm: f32, text: String, color: C
                 StrokeKind::Inside,
             );
         }
-        ui.label(
-            RichText::new(text)
-                .font(FontId::new(9.5, FontFamily::Monospace))
-                .color(TEXT_PRIMARY),
+        ui.add_sized(
+            Vec2::new(48.0, 14.0),
+            egui::Label::new(
+                RichText::new(text)
+                    .font(FontId::new(9.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            )
+            .truncate(),
         );
     });
 }

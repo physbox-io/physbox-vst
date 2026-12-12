@@ -1,6 +1,9 @@
 //! Mesh 3D simulation PNG base64 decoder, O(1) revision/hash texture cache,
 //! aspect-ratio-preserving viewport renderer, and procedural acoustic schematic fallback.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use base64::Engine as _;
 use nih_plug_egui::egui::{
     self, Align2, Color32, ColorImage, Context, CornerRadius, FontFamily, FontId, Pos2, Rect,
@@ -8,8 +11,7 @@ use nih_plug_egui::egui::{
 };
 
 use super::theme::{
-    extract_neon_accent_from_rgba, paint_gaussian_glow, paint_neon_circle_glow,
-    paint_neon_frame_9slice, studio_card, telemetry_badge, with_alpha, InstrumentAccent,
+    extract_neon_accent_from_rgba, studio_card, telemetry_badge, with_alpha, InstrumentAccent,
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, BG_CARD_INNER, BORDER_SUBTLE,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -229,6 +231,128 @@ impl SimulationTextureCache {
         }
     }
 
+    /// Decodes a raw JPEG/PNG byte slice into `DecodedPreviewImage`.
+    fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedPreviewImage, String> {
+        let dyn_img = image::load_from_memory(bytes)
+            .map_err(|e| format!("Failed to decode embedded preset artwork: {e}"))?;
+        let rgba = dyn_img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        Ok(DecodedPreviewImage {
+            width,
+            height,
+            rgba8: rgba.into_raw(),
+        })
+    }
+
+    /// Returns the embedded Nano Banana bespoke 16:9 studio artwork JPEG bytes for a built-in preset.
+    fn embedded_preset_artwork_bytes(preset_name: &str) -> Option<&'static [u8]> {
+        let low = preset_name.to_ascii_lowercase();
+        if low.contains("ethereal") || (low.contains("cello") && low.contains("bowl")) {
+            Some(include_bytes!("../../assets/presets/20_ethereal_cello_bowl_lyre.jpg"))
+        } else if low.contains("leviathan") || low.contains("contrabass") {
+            Some(include_bytes!("../../assets/presets/21_glass_leviathan_contrabass.jpg"))
+        } else if low.contains("clarinet") {
+            Some(include_bytes!("../../assets/presets/01_grenadilla_clarinet.jpg"))
+        } else if low.contains("cornet") || low.contains("trumpet") || low.contains("brass") {
+            Some(include_bytes!("../../assets/presets/02_spun_brass_cornet.jpg"))
+        } else if low.contains("flute") {
+            Some(include_bytes!("../../assets/presets/03_silver_concert_flute.jpg"))
+        } else if low.contains("cello") || low.contains("violoncello") {
+            Some(include_bytes!("../../assets/presets/04_cremonese_bowed_cello.jpg"))
+        } else if low.contains("marimba") {
+            Some(include_bytes!("../../assets/presets/05_rosewood_marimba.jpg"))
+        } else if low.contains("carillon") || low.contains("glockenspiel") {
+            Some(include_bytes!("../../assets/presets/06_steel_carillon.jpg"))
+        } else if low.contains("lyre") || low.contains("harp") {
+            Some(include_bytes!("../../assets/presets/07_soundbox_bronze_lyre.jpg"))
+        } else if low.contains("whoopee") || low.contains("flatulophone") {
+            Some(include_bytes!("../../assets/presets/08_whoopee_flatulophone.jpg"))
+        } else if low.contains("singing bowl") || low.contains("crystal") {
+            Some(include_bytes!("../../assets/presets/09_crystal_singing_bowl.jpg"))
+        } else if low.contains("piano") {
+            Some(include_bytes!("../../assets/presets/10_concert_grand_piano.jpg"))
+        } else if low.contains("guitar") {
+            Some(include_bytes!("../../assets/presets/11_concert_classical_guitar.jpg"))
+        } else if low.contains("ocarina") {
+            Some(include_bytes!("../../assets/presets/12_ceramic_ocarina.jpg"))
+        } else if low.contains("vibraphone") {
+            Some(include_bytes!("../../assets/presets/13_vibraphone_resonators.jpg"))
+        } else if low.contains("tuning fork") {
+            Some(include_bytes!("../../assets/presets/14_steel_tuning_fork.jpg"))
+        } else if low.contains("hi-hat") || low.contains("hihat") {
+            Some(include_bytes!("../../assets/presets/18_b20_closed_hihat.jpg"))
+        } else if low.contains("cymbal") || low.contains("crash") {
+            Some(include_bytes!("../../assets/presets/15_b20_crash_cymbal.jpg"))
+        } else if low.contains("snare") {
+            Some(include_bytes!("../../assets/presets/16_maple_concert_snare.jpg"))
+        } else if low.contains("timpani") {
+            Some(include_bytes!("../../assets/presets/17_copper_kettle_timpani.jpg"))
+        } else if low.contains("mark tree") || low.contains("chime") {
+            Some(include_bytes!("../../assets/presets/19_mark_tree_bar_chimes.jpg"))
+        } else {
+            None
+        }
+    }
+
+    /// Uploads bespoke Nano Banana preset artwork (preferred for built-in presets) or falls back
+    /// to the embedded `preview_png_base64` for custom user `.meshvst` files.
+    pub fn get_or_upload_preset_artwork(
+        &mut self,
+        ctx: &Context,
+        preset_revision: u64,
+        preset_name: &str,
+        preview_png_base64: Option<&str>,
+    ) -> Option<(&TextureHandle, (u32, u32))> {
+        if let Some(art_bytes) = Self::embedded_preset_artwork_bytes(preset_name) {
+            let mut hasher = DefaultHasher::new();
+            preset_name.hash(&mut hasher);
+            art_bytes.len().hash(&mut hasher);
+            let art_hash = hasher.finish() | 1;
+            let key = (preset_revision, art_hash);
+            if self.cached_key != Some(key) {
+                let same_art = self.cached_key.map(|(_, h)| h) == Some(art_hash)
+                    && self.decoded_dims.is_some();
+                self.cached_key = Some(key);
+                if !same_art {
+                    self.texture = None;
+                    self.pending_rgba = None;
+                    self.decoded_dims = None;
+                    self.extracted_accent = None;
+                    self.last_error = None;
+                    self.decode_count += 1;
+                    match Self::decode_image_bytes(art_bytes) {
+                        Ok(img) => {
+                            self.decoded_dims = Some((img.width, img.height));
+                            self.extracted_accent =
+                                extract_neon_accent_from_rgba(&img.rgba8, img.width, img.height);
+                            self.pending_rgba = Some(img);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(img) = self.pending_rgba.take() {
+                let color_image = ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba8,
+                );
+                let handle = ctx.load_texture(
+                    format!("mesh_preset_art_r{preset_revision}"),
+                    color_image,
+                    TextureOptions::LINEAR,
+                );
+                self.texture = Some(handle);
+            }
+            return match (&self.texture, self.decoded_dims) {
+                (Some(tex), Some(dims)) => Some((tex, dims)),
+                _ => None,
+            };
+        }
+        self.get_or_upload_texture(ctx, preset_revision, preview_png_base64)
+    }
+
     /// Ensures the GPU `egui::TextureHandle` is uploaded once per preset change and returns it.
     pub fn get_or_upload_texture(
         &mut self,
@@ -258,9 +382,10 @@ impl SimulationTextureCache {
     }
 }
 
-/// Clean, uncluttered recessed-glass Hero Instrument Stage for the front PLAY faceplate.
-/// Zero CAD grid noise or telemetry pill clutter — just the 3D instrument render, subtle
-/// audio-reactive neon edge glow, and quiet etched title/subtitle.
+/// Full-bleed editorial Hero Instrument Stage for the front PLAY faceplate.
+/// Renders bespoke Nano Banana preset artwork (or 3D render fallback) edge-to-edge with
+/// aspect-fill cropping, a smooth dark bottom gradient scrim, and crisp editorial typography
+/// (no waveform clutter, no inner box borders).
 #[allow(clippy::too_many_arguments)]
 pub fn show_hero_instrument_stage(
     ui: &mut Ui,
@@ -270,11 +395,11 @@ pub fn show_hero_instrument_stage(
     preview_png_base64: Option<&str>,
     telemetry: &ViewportTelemetry<'_>,
     accent: InstrumentAccent,
-    glow_tex: Option<egui::TextureId>,
-    neon_frame_tex: Option<egui::TextureId>,
+    _glow_tex: Option<egui::TextureId>,
+    _neon_frame_tex: Option<egui::TextureId>,
     live_energy: f32,
-    active_voices: u32,
-    time_sec: f64,
+    _active_voices: u32,
+    _time_sec: f64,
     stage_height: f32,
 ) {
     let stage_w = ui.available_width().max(260.0);
@@ -282,7 +407,7 @@ pub fn show_hero_instrument_stage(
     let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::hover());
 
     let uploaded = cache
-        .get_or_upload_texture(ctx, preset_revision, preview_png_base64)
+        .get_or_upload_preset_artwork(ctx, preset_revision, telemetry.preset_name, preview_png_base64)
         .map(|(tex, dims)| (tex.id(), dims));
 
     if !ui.is_rect_visible(stage_rect) {
@@ -290,143 +415,140 @@ pub fn show_hero_instrument_stage(
     }
 
     let painter = ui.painter_at(stage_rect);
-    let cr = CornerRadius::same(12);
+    let cr = CornerRadius::same(8);
     let e = live_energy.clamp(0.0, 1.0);
-    let t = time_sec as f32;
 
-    // Deep recessed matte carbon-glass display well
-    painter.rect_filled(stage_rect, cr, Color32::from_rgba_unmultiplied(11, 11, 13, 240));
-
-    // Silky smooth optical Gaussian neon spotlight behind the 3D instrument (zero banding)
-    let center = stage_rect.center();
-    let max_r = stage_rect.width().min(stage_rect.height()) * 0.78;
-    let idle_breath = 0.5 + 0.5 * (t * 1.1).sin();
-    paint_gaussian_glow(
-        &painter,
-        glow_tex,
-        center,
-        max_r * 1.15,
-        accent.primary,
-        (42.0 + 14.0 * idle_breath + 68.0 * e).min(150.0) as u8,
-    );
-    paint_gaussian_glow(
-        &painter,
-        glow_tex,
-        center + Vec2::new(max_r * 0.18, -max_r * 0.08),
-        max_r * 0.65,
-        accent.secondary,
-        (22.0 + 44.0 * e).min(95.0) as u8,
-    );
-
-    // Subtle concentric audio-reactive neon ripple only when playing
-    if e > 0.04 || active_voices > 0 {
-        for i in 0..2 {
-            let phase = (t * (0.55 + 0.8 * e) + i as f32 * 0.5) % 1.0;
-            let r = max_r * (0.34 + 0.72 * phase);
-            let fade = (1.0 - phase).powf(1.5);
-            let a = ((20.0 + 75.0 * e) * fade).clamp(0.0, 110.0) as u8;
-            painter.circle_stroke(
-                center,
-                r,
-                Stroke::new(1.2_f32 + 1.2 * e * fade, with_alpha(accent.primary, a)),
-            );
-        }
-    }
-
-    // Reserve clean bottom margin for the quiet etched instrument title
-    let image_area = Rect::from_min_max(
-        Pos2::new(stage_rect.left() + 18.0, stage_rect.top() + 14.0),
-        Pos2::new(stage_rect.right() - 18.0, stage_rect.bottom() - 42.0),
-    );
+    // Deep obsidian base fill
+    painter.rect_filled(stage_rect, cr, Color32::from_rgb(13, 15, 19));
 
     if let Some((tex_id, (img_w, img_h))) = uploaded {
+        // Aspect-fill (cover) UV crop so artwork fills 100% edge-to-edge with zero letterboxing
         let img_aspect = (img_w as f32) / (img_h.max(1) as f32);
-        let box_aspect = image_area.width() / image_area.height().max(1.0);
-        let fitted = if img_aspect > box_aspect {
-            let w = image_area.width();
-            Vec2::new(w, (w / img_aspect).max(1.0))
+        let box_aspect = stage_rect.width() / stage_rect.height().max(1.0);
+        let uv = if img_aspect > box_aspect {
+            let keep = (box_aspect / img_aspect).clamp(0.1, 1.0);
+            let pad = 0.5 * (1.0 - keep);
+            Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
         } else {
-            let h = image_area.height();
-            Vec2::new((h * img_aspect).max(1.0), h)
+            let keep = (img_aspect / box_aspect).clamp(0.1, 1.0);
+            let pad = 0.5 * (1.0 - keep);
+            Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
         };
-        let img_rect = Rect::from_center_size(image_area.center(), fitted);
 
-        // Soft neon rim glow around the 3D render
-        painter.rect_stroke(
-            img_rect.expand(2.0),
-            CornerRadius::same(8),
-            Stroke::new(2.6_f32, with_alpha(accent.primary, (16.0 + 48.0 * e) as u8)),
-            StrokeKind::Outside,
+        let tint = Color32::from_rgb(
+            (238.0 + 17.0 * e).min(255.0) as u8,
+            (238.0 + 17.0 * e).min(255.0) as u8,
+            (242.0 + 13.0 * e).min(255.0) as u8,
         );
-        painter.image(
-            tex_id,
-            img_rect,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        painter.rect_stroke(
-            img_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0_f32, with_alpha(accent.primary, (65.0 + 115.0 * e) as u8)),
-            StrokeKind::Outside,
-        );
+        let img_shape = egui::epaint::RectShape::filled(stage_rect, cr, tint)
+            .with_texture(tex_id, uv);
+        painter.add(egui::Shape::Rect(img_shape));
     } else {
-        draw_procedural_schematic(&painter, image_area, &telemetry.schematic);
+        draw_procedural_schematic(&painter, stage_rect.shrink(14.0), &telemetry.schematic);
     }
 
-    // Quiet etched instrument name + pitch/category at bottom-left of the glass bezel
-    let title_pos = Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 28.0);
+    // Smooth vertical gradient scrim over bottom 52% of hero for crisp editorial legibility
+    let scrim_top = stage_rect.top() + stage_rect.height() * 0.48;
+    let mut mesh = egui::Mesh::default();
+    let c_top = Color32::from_rgba_unmultiplied(13, 15, 19, 0);
+    let c_mid = Color32::from_rgba_unmultiplied(13, 15, 19, 145);
+    let c_bot = Color32::from_rgba_unmultiplied(13, 15, 19, 238);
+    let y_mid = scrim_top + (stage_rect.bottom() - scrim_top) * 0.45;
+    let add_band = |mesh: &mut egui::Mesh, y0: f32, y1: f32, c0: Color32, c1: Color32| {
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(stage_rect.left(), y0),
+            uv: Pos2::ZERO,
+            color: c0,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(stage_rect.right(), y0),
+            uv: Pos2::ZERO,
+            color: c0,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(stage_rect.right(), y1),
+            uv: Pos2::ZERO,
+            color: c1,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(stage_rect.left(), y1),
+            uv: Pos2::ZERO,
+            color: c1,
+        });
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    add_band(&mut mesh, scrim_top, y_mid, c_top, c_mid);
+    add_band(&mut mesh, y_mid, stage_rect.bottom(), c_mid, c_bot);
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Clean editorial title + subtitle at bottom-left
+    let title_pos = Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 32.0);
     painter.text(
         title_pos,
         Align2::LEFT_CENTER,
         telemetry.preset_name,
-        FontId::new(15.0, FontFamily::Proportional),
-        TEXT_PRIMARY,
+        FontId::new(17.5, FontFamily::Proportional),
+        Color32::from_rgb(245, 246, 250),
     );
     let sub = format!("{}  ·  {}", telemetry.category, telemetry.badge_pitch);
     painter.text(
-        Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 12.0),
+        Pos2::new(stage_rect.left() + 16.0, stage_rect.bottom() - 14.0),
         Align2::LEFT_CENTER,
         sub,
-        FontId::new(10.0, FontFamily::Monospace),
-        with_alpha(accent.primary, 200),
+        FontId::new(11.0, FontFamily::Proportional),
+        Color32::from_rgb(165, 172, 186),
     );
 
-    // Subtle glowing 3D-IR status pip at bottom-right when present
+    // Subtle translucent 3D-IR pill badge at bottom-right when present
     if telemetry.badge_body_ir.is_some() {
-        let pip_pos = Pos2::new(stage_rect.right() - 16.0, stage_rect.bottom() - 18.0);
         let ir_galley = painter.layout_no_wrap(
             "3D BODY IR".to_string(),
-            FontId::new(9.0, FontFamily::Monospace),
-            TEXT_SECONDARY,
+            FontId::new(9.5, FontFamily::Monospace),
+            Color32::from_rgb(212, 220, 232),
         );
-        let dot_x = pip_pos.x - ir_galley.size().x - 10.0;
-        paint_neon_circle_glow(&painter, Pos2::new(dot_x, pip_pos.y), 2.8, ACCENT_EMERALD, 0.8);
-        painter.circle_filled(Pos2::new(dot_x, pip_pos.y), 2.6, ACCENT_EMERALD);
+        let pill_w = ir_galley.size().x + 24.0;
+        let pill_h = 20.0;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(stage_rect.right() - pill_w - 12.0, stage_rect.bottom() - pill_h - 10.0),
+            Vec2::new(pill_w, pill_h),
+        );
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(13, 15, 19, 195),
+        );
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            StrokeKind::Inside,
+        );
+        painter.circle_filled(
+            Pos2::new(pill_rect.left() + 9.0, pill_rect.center().y),
+            3.0,
+            ACCENT_EMERALD,
+        );
         painter.galley(
-            Pos2::new(pip_pos.x - ir_galley.size().x, pip_pos.y - ir_galley.size().y * 0.5),
+            Pos2::new(pill_rect.left() + 16.0, pill_rect.center().y - ir_galley.size().y * 0.5),
             ir_galley,
-            TEXT_SECONDARY,
+            Color32::from_rgb(212, 220, 232),
         );
     }
 
-    // Subtle top glass specular reflection line
-    painter.line_segment(
-        [
-            Pos2::new(stage_rect.left() + 20.0, stage_rect.top() + 1.5),
-            Pos2::new(stage_rect.right() - 20.0, stage_rect.top() + 1.5),
-        ],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
-    );
-
-    // Genuine 9-slice optical Gaussian neon-tube glow around the recessed glass bay
-    paint_neon_frame_9slice(
-        ui.painter(),
-        neon_frame_tex,
+    // Crisp 1px hairline border (replaces heavy neon tube)
+    painter.rect_stroke(
         stage_rect,
-        12,
-        accent.primary,
-        0.35 + e * 0.65,
+        cr,
+        Stroke::new(
+            1.0_f32,
+            if e > 0.05 {
+                with_alpha(accent.primary, (45.0 + 75.0 * e) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+            },
+        ),
+        StrokeKind::Inside,
     );
 }
 
